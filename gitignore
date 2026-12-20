@@ -1,0 +1,12 @@
+# Katılımcı verisi ve çıktılar paylaşılmaz
+data/
+*.csv
+*.xlsx
+*.html
+*.png
+yerel_ayarlar.R
+
+# R
+.Rhistory
+.RData
+.Rproj.user/

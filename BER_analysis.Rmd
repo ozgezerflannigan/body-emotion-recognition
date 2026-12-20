@@ -1,0 +1,1180 @@
+---
+title: "BER: Study 1 ve Study 2"
+author: "OGF"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: yes
+    toc_depth: 3
+    toc_float:
+      collapsed: no
+    theme: lumen
+    number_sections: yes
+editor_options:
+  chunk_output_type: console
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      error = TRUE,   # bir model kurulamazsa rapor yine oluşur, hata raporda görünür
+                      fig.width = 8, fig.height = 5)
+
+# Gerekirse bir kez çalıştırın:
+# install.packages(c("dplyr", "tidyr", "purrr", "openxlsx", "lme4", "emmeans",
+#                    "car", "ggplot2", "knitr", "BayesFactor", "table1", "psych",
+#                    "patchwork", "scales"))
+library(dplyr)
+library(tidyr)
+library(purrr)
+library(openxlsx)
+library(lme4)
+library(emmeans)
+library(car)
+library(ggplot2)
+library(knitr)
+options(contrasts = c("contr.sum", "contr.poly"))   # tip 3 testler için toplam kodlaması
+```
+
+Bu dosya "BER çalışması: Araştırma soruları ve analiz planı" belgesindeki analizleri uygular. Veri, birleştirme dosyasının (`BER_IKCU.Rmd`) oluşturduğu Excel'den okunur; iki çalışmanın dosyaları aynı klasörde birleştirilmiş olmalıdır. Kodda `orneklem` değişkeni A = Çalışma 1 (32 deneme), B = Çalışma 2 (256 deneme) anlamına gelir.
+
+* **Çalışma 1 (Ç1a–Ç1c):** Görsellerin Türk örneklemindeki geçerliliği ve Çalışma 2 için etki büyüklüğü kestirimleri.
+* **Çalışma 2, ana sorular (AS1–AS3):** Doğrulayıcı testler.
+* **Çalışma 2, ikincil sorular (İS1–İS3).**
+* **Çalışma 2, keşifsel sorular (KS1–KS5):** Kişilik, yaş ve cinsiyet. Duyarlılık analizi olarak iki çalışmanın birleşik verisinde de tekrarlanır. Sonuçlar hipotez testi olarak yorumlanmaz.
+
+# Ayarlar
+
+```{r ayarlar}
+girdi_dosyasi <- "BER_data.xlsx"                 # BER_IKCU.Rmd output
+cikti_dosyasi <- "BER_analyses_results.xlsx"  # sonuç tablolarının kaydedileceği dosya
+
+# --- Sürüm ---------------------------------------------------------------------
+surum_B_adi <- "BodyOnly_v2"   # 256 denemelik sürümün expName değeri (büyük/küçük harf fark etmez)
+ortak_deneme <- 32             # iki sürümde ortak ilk deneme sayısı
+
+# --- Dışlama ölçütleri (plan: "Dışlama ölçütleri") ------------------------------
+min_uzun_dogruluk <- 0.25      # uzun sunumda doğruluk bu değer veya altındaysa dışla
+max_yanitsiz      <- 0.20      # yanıtsız deneme oranı bundan fazlaysa dışla
+rt_alt            <- 0.30      # bu değerden kısa RT'li denemeler çıkarılır (sn)
+
+# --- Kişilik değişkenleri (keşifsel) --------------------------------------------
+kaygi_olc  <- c("PDO_DIS", "BISBAS_BIS")
+odul_olc   <- c("BISBAS_BAS_OdulDuyarl", "PDO_DAS")
+tehdit_olc <- c("PDO_Kac", "PDO_Don")
+psik_olc   <- c("LEVENSON_Birincil", "LEVENSON_Ikincil")
+
+# --- Kendi bildirdiği nörolojik / psikiyatrik tanı ------------------------------
+# FALSE: Tanı yazanlar ana analizlerde kalır; raporun sonunda aynı ana modeller onlarsız tekrarlanır.
+# TRUE : Tanı yazanlar baştan dışlanır ve bütün rapor onlarsız çalışır. Çıktı Excel'i ve şekiller
+#        "_tanisiz" ekiyle kaydedilir, böylece iki sürüm birbirinin üzerine yazmaz.
+tani_dislama <- FALSE
+# "Tanı yok" sayılan yanıtlar (büyük/küçük harf fark etmez). Boş bırakılan yanıtlar da tanı yok sayılır.
+tani_yok <- c("yok", "hay\u0131r", "hayir", "yoktur", "no", "none", "-", "")
+dosya_eki <- if (tani_dislama) "_tanisiz" else ""
+
+tehdit_duygulari <- c("anger", "fear")
+tost_sinir <- 0.05             # eşdeğerlik sınırı: ± 5 yüzde puan
+ks_birlesik <- TRUE            # keşifsel modelleri iki çalışmanın birleşik verisinde de çalıştır
+
+# Lopez ve ark. (2017) normları: hedef duyguyla doğru kategorize edilme oranı (0-1).
+# Kaynak: makalenin "Full Ratings & Confusion Matrix" tablosu. Normlar 5 seçenekle (iğrenme dahil,
+# şans = .20) ve süre sınırı olmadan toplanmıştır; bu çalışmada 4 seçenek vardır (şans = .25).
+lopez_norm <- c(
+  Anger2_Female   = 0.96, Anger2_Male   = 1.00, Anger3_Female   = 0.88, Anger3_Male   = 1.00,
+  Fear1_Female    = 0.85, Fear1_Male    = 1.00, Fear2_Female    = 0.73, Fear2_Male    = 0.96,
+  Joy1_Female     = 0.77, Joy1_Male     = 0.88, Joy2_Female     = 0.65, Joy2_Male     = 0.81,
+  Sadness1_Female = 0.88, Sadness1_Male = 0.81, Sadness2_Female = 0.73, Sadness3_Male = 0.85)
+set.seed(2026)
+```
+
+# Yardımcı fonksiyonlar
+
+```{r yardimci}
+# Karma lojistik model: formüller sırayla denenir (önce rastgele eğimli, sonra sadeleştirilmiş).
+# Yakınsamayan ya da tekil modeller bir sonraki formüle geçer; hiçbiri temiz değilse en iyisi işaretlenir.
+glmm <- function(formuller, veri) {
+  yakinsama_sorunu <- function(m) {
+    msj <- m@optinfo$conv$lme4$messages
+    msj <- msj[!grepl("singular", msj)]
+    se <- sqrt(diag(as.matrix(vcov(m))))
+    length(msj) > 0 || any(!is.finite(se)) || any(se < 0.01)
+  }
+  uydur <- function(f, opt) tryCatch(
+    suppressWarnings(glmer(as.formula(f), data = veri, family = binomial,
+                           control = glmerControl(optimizer = opt, optCtrl = list(maxfun = 2e5)))),
+    error = function(e) NULL)
+  son <- NULL; son_tekil <- NULL
+  for (f in formuller) {
+    for (opt in c("bobyqa", "Nelder_Mead")) {
+      m <- uydur(f, opt)
+      if (!is.null(m) && !yakinsama_sorunu(m)) break
+    }
+    if (is.null(m)) next
+    if (!yakinsama_sorunu(m) && !isSingular(m)) { son <- m; break }
+    if (!yakinsama_sorunu(m) && is.null(son_tekil)) son_tekil <- m
+    if (is.null(son)) son <- m
+  }
+  if (!is.null(son_tekil) && (yakinsama_sorunu(son) || isSingular(son))) son <- son_tekil
+  if (is.null(son)) stop("Model kurulamad\u0131.")
+  attr(son, "yakinsama_sorunu") <- yakinsama_sorunu(son)
+  cat("\n\nKullan\u0131lan model: `", deparse(formula(son), width.cutoff = 500), "`",
+      if (isSingular(son)) " (UYARI: tekil uyum)" else "",
+      if (attr(son, "yakinsama_sorunu")) " (UYARI: model yak\u0131nsamad\u0131; sonu\u00e7lar\u0131 yorumlamay\u0131n)" else "",
+      "\n\n", sep = "")
+  son
+}
+
+# Sabit etkiler tablosu (OR ve %95 Wald GA)
+or_tablo <- function(m, baslik = NULL, yazdir = TRUE) {
+  s <- summary(m)$coefficients
+  ga <- confint(m, method = "Wald", parm = "beta_")
+  tab <- tibble(Terim = rownames(s), b = s[, 1], SH = s[, 2],
+                OR = exp(s[, 1]), OR_alt = exp(ga[, 1]), OR_ust = exp(ga[, 2]),
+                z = s[, 3], p = s[, 4],
+                uyari = ifelse(isTRUE(attr(m, "yakinsama_sorunu")),
+                               "Model yak\u0131nsamad\u0131: tahmin g\u00fcvenilmez",
+                        ifelse(abs(s[, 1]) > 10 | s[, 2] > 10,
+                               "Ay\u0131r\u0131m (separation): tahmin g\u00fcvenilmez", "")))
+  if (yazdir) print(kable(tab, digits = 3, caption = baslik))
+  invisible(tab)
+}
+
+holm <- function(df, ...) {
+  if (is.null(df) || nrow(df) == 0 || !"p" %in% names(df)) return(df)
+  df %>% group_by(...) %>% mutate(p_Holm = p.adjust(p, "holm")) %>% ungroup()
+}
+
+# Katılımcı düzeyinde eşleştirilmiş karşılaştırma: t, Wilcoxon, dz
+eslestirilmis <- function(x, y, etiket) {
+  ok <- complete.cases(x, y); x <- x[ok]; y <- y[ok]
+  if (length(x) < 3) return(tibble(Karsilastirma = etiket, n = length(x)))
+  tt <- t.test(x, y, paired = TRUE)
+  wt <- suppressWarnings(wilcox.test(x, y, paired = TRUE, exact = FALSE))
+  tibble(Karsilastirma = etiket, n = length(x), Ort_1 = mean(x), Ort_2 = mean(y),
+         Fark = mean(x - y), t = unname(tt$statistic), sd = unname(tt$parameter),
+         p = tt$p.value, p_Wilcoxon = wt$p.value, dz = mean(x - y) / sd(x - y))
+}
+
+# Bağımsız gruplar için TOST (Welch), sınırlar ± tost_sinir
+tost_welch <- function(x, y, sinir) {
+  alt <- t.test(x, y, mu = -sinir, alternative = "greater")
+  ust <- t.test(x, y, mu =  sinir, alternative = "less")
+  fark <- t.test(x, y)
+  tibble(Ort_A = mean(x), Ort_B = mean(y), Fark = mean(x) - mean(y),
+         GA90_alt = t.test(x, y, conf.level = 0.90)$conf.int[1],
+         GA90_ust = t.test(x, y, conf.level = 0.90)$conf.int[2],
+         p_fark = fark$p.value, p_TOST = max(alt$p.value, ust$p.value),
+         Sonuc = ifelse(max(alt$p.value, ust$p.value) < .05, "E\u015fde\u011fer", "E\u015fde\u011ferlik g\u00f6sterilemedi"))
+}
+
+# Wilson %95 GA
+wilson <- function(k, n, z = 1.96) {
+  p <- k / n; m <- (p + z^2 / (2 * n)) / (1 + z^2 / n)
+  h <- z * sqrt(p * (1 - p) / n + z^2 / (4 * n^2)) / (1 + z^2 / n)
+  cbind(alt = m - h, ust = m + h)
+}
+
+bf10 <- function(x, y) {
+  if (!requireNamespace("BayesFactor", quietly = TRUE)) return(NA_real_)
+  ok <- complete.cases(x, y)
+  if (sum(ok) < 5) return(NA_real_)
+  tryCatch(BayesFactor::extractBF(BayesFactor::correlationBF(x[ok], y[ok]))$bf,
+           error = function(e) NA_real_)
+}
+
+
+# Makale için karışıklık matrisi şekli (A: 300 ms, B: 1500 ms, C: fark). patchwork varsa üç panel tek şekil olur.
+karisiklik_sekli <- function(veri, dosya = NULL) {
+  en <- c(anger = "Anger", fear = "Fear", joy = "Happiness", sadness = "Sadness")
+  km <- veri %>% mutate(sunum = ifelse(sure_c < 0, "300 ms", "1500 ms")) %>%
+    count(sunum, emotion, yanit) %>% complete(sunum, emotion, yanit, fill = list(n = 0)) %>%
+    group_by(sunum, emotion) %>% mutate(oran = n / sum(n)) %>% ungroup() %>%
+    mutate(Presented = factor(en[emotion], levels = rev(en)), Response = factor(en[as.character(yanit)], levels = en),
+           kosegen = as.character(emotion) == as.character(yanit),
+           etiket = sub("^0", "", sprintf("%.2f", oran)))
+  ortak <- list(geom_tile(colour = "white", linewidth = 1),
+                coord_equal(), labs(x = "Response", y = "Presented emotion"),
+                theme_minimal(base_size = 10),
+                theme(panel.grid = element_blank(), axis.text.x = element_text(angle = 35, hjust = 1),
+                      legend.position = "bottom", plot.title = element_text(face = "bold", size = 9, hjust = 0)))
+  ab <- ggplot(km %>% mutate(sunum = factor(paste(ifelse(sunum == "300 ms", "A", "B"), sunum), levels = c("A 300 ms", "B 1500 ms"))),
+               aes(Response, Presented, fill = oran)) + ortak +
+    geom_text(aes(label = etiket, colour = oran > .55, fontface = ifelse(kosegen, "bold", "plain")), size = 3) +
+    scale_colour_manual(values = c(`FALSE` = "#1a1a1a", `TRUE` = "white"), guide = "none") +
+    scale_fill_gradientn(colours = c("#ffffff", "#cce3fd", "#84b9f3", "#338ced", "#1b64be", "#0e3d7e"),
+                         limits = c(0, 1), name = "Proportion of trials") +
+    guides(fill = guide_colourbar(barwidth = grid::unit(7, "cm"), title.position = "top")) +
+    facet_wrap(~ sunum) + theme(strip.text = element_text(face = "bold", hjust = 0))
+  fark <- km %>% select(sunum, Presented, Response, kosegen, oran) %>%
+    pivot_wider(names_from = sunum, values_from = oran) %>%
+    mutate(d = round(`300 ms` - `1500 ms`, 2), etiket = paste0(ifelse(d > 0, "+", ifelse(d < 0, "\u2212", "")),
+                                                  sub("^0", "", sprintf("%.2f", abs(d)))))
+  c_panel <- ggplot(fark, aes(Response, Presented, fill = d)) + ortak +
+    geom_text(aes(label = etiket, colour = abs(d) > .13, fontface = ifelse(kosegen, "bold", "plain")), size = 3) +
+    scale_colour_manual(values = c(`FALSE` = "#1a1a1a", `TRUE` = "white"), guide = "none") +
+    scale_fill_gradientn(colours = c("#1b64be", "#84b9f3", "#efefef", "#f29a9a", "#c93a3b"),
+                         limits = c(-.2, .2), oob = scales::squish, name = "Difference (300 \u2212 1500 ms)") +
+    ggtitle("C Difference") + guides(fill = guide_colourbar(barwidth = grid::unit(4.5, "cm"), title.position = "top"))
+  if (requireNamespace("patchwork", quietly = TRUE)) {
+    sekil <- patchwork::wrap_plots(ab, c_panel, widths = c(2, 1))
+    print(sekil)
+    if (!is.null(dosya)) ggsave(dosya, sekil, width = 10.5, height = 4.6, dpi = 600, bg = "white")
+  } else { print(ab); print(c_panel) }
+}
+
+# Türkçe harfleri koruyarak küçük harfe çevirir (R'ın tolower'ı "İ" harfini bozabilir)
+tr_kucuk <- function(x) tolower(trimws(chartr("\u0130I\u015e\u011e\u00dc\u00d6\u00c7", "i\u0131\u015f\u011f\u00fc\u00f6\u00e7", as.character(x))))
+
+# Bölüm: yazım, büyük/küçük harf ve kısaltma farklarından bağımsız iki grup.
+# Psikoloji çift anadal (ÇAP) öğrencileri psikolojiye dahil; PDR (Psikolojik Danışmanlık ve Rehberlik) "Diğer".
+bolum_grup <- function(x) {
+  x0 <- tr_kucuk(x)
+  factor(case_when(
+    is.na(x0) | x0 == "" ~ NA_character_,
+    grepl("pdr|rehberlik|dan[\u0131i][\u015fs]manl[\u0131i]k", x0) ~ "Di\u011fer",
+    grepl("ps[i\u0131]?k|psy", x0) ~ "Psikoloji",
+    TRUE ~ "Di\u011fer"), levels = c("Psikoloji", "Di\u011fer"))
+}
+
+# Sınıf: "1", "1. sınıf", "birinci", "ilk", "son sınıf", "hazırlık", "yüksek lisans" gibi yazımları birleştirir
+sinif_grup <- function(x) {
+  x0 <- tr_kucuk(x)
+  rakam <- suppressWarnings(as.integer(sub("^\\D*(\\d).*$", "\\1", x0)))
+  rakam[!grepl("\\d", x0)] <- NA
+  factor(case_when(
+    is.na(x0) | x0 == "" ~ NA_character_,
+    grepl("haz[\u0131i]rl[\u0131i]k", x0) ~ "Haz\u0131rl\u0131k",
+    grepl("y[\u00fcu]ksek|lisans[\u00fcu]st|master|doktora|^yl$|^yl\\b|phd", x0) ~ "Lisans\u00fcst\u00fc",
+    rakam %in% 1:4 ~ as.character(rakam),
+    rakam %in% 5:8 ~ "5+",
+    grepl("birinci|^bir\\b|^ilk", x0) ~ "1",
+    grepl("ikinci|^iki\\b", x0) ~ "2",
+    grepl("[\u00fcu][\u00e7c][\u00fcu]nc[\u00fcu]|^[\u00fcu][\u00e7c]\\b", x0) ~ "3",
+    grepl("d[\u00f6o]rd[\u00fcu]nc[\u00fcu]|^d[\u00f6o]rt\\b|^son", x0) ~ "4",
+    grepl("be[\u015fs]inci|alt[\u0131i]nc[\u0131i]", x0) ~ "5+",
+    TRUE ~ "Di\u011fer"), levels = c("Haz\u0131rl\u0131k", "1", "2", "3", "4", "5+", "Lisans\u00fcst\u00fc", "Di\u011fer"))
+}
+
+sonuclar <- list()   # Excel'e yazılacak tablolar
+```
+
+# Veri hazırlığı
+
+```{r veri}
+d_ham <- read.xlsx(girdi_dosyasi, sheet = "Denemeler_Olcekler")
+
+# Tuş -> duygu eşleşmesi verideki doğru yanıtlardan çıkarılır
+tus_tablosu <- table(d_ham$corrAnsb, d_ham$emotion)
+tus_duygu <- setNames(colnames(tus_tablosu)[apply(tus_tablosu, 1, which.max)], rownames(tus_tablosu))
+kable(data.frame(tus = names(tus_duygu), duygu = tus_duygu),
+      caption = "Veriden \u00e7\u0131kar\u0131lan tu\u015f-duygu e\u015fle\u015fmesi", row.names = FALSE)
+
+duygu_tr <- c(anger = "\u00d6fke", fear = "Korku", joy = "Mutluluk", sadness = "\u00dcz\u00fcnt\u00fc")
+
+d_tum <- d_ham %>%
+  mutate(
+    katilimci = kaynak_dosya,
+    uyaran    = sub("\\.png$", "", basename(bodystim), ignore.case = TRUE),
+    duygu     = factor(emotion, levels = names(duygu_tr)),
+    sure      = factor(ifelse(duration_s < 1, "K\u0131sa (300 ms)", "Uzun (1500 ms)")),
+    sure_c    = ifelse(duration_s < 1, -0.5, 0.5),
+    tehdit_c  = ifelse(emotion %in% tehdit_duygulari, 0.5, -0.5),
+    model_c   = ifelse(model_sex == "male", 0.5, -0.5),
+    yanit     = factor(unname(tus_duygu[as.character(key_resp_3.keys)]), levels = names(duygu_tr)),
+    yanitsiz  = is.na(yanit),
+    dogru     = as.numeric(!yanitsiz & as.character(yanit) == emotion),
+    rt        = as.numeric(key_resp_3.rt),
+    tekrar    = (deneme_no - 1) %/% ortak_deneme + 1,
+    ortak     = deneme_no <= ortak_deneme,
+    tehdit_etiketi    = as.numeric(yanit %in% tehdit_duygulari),
+    mutluluk_etiketi  = as.numeric(yanit %in% "joy")
+  ) %>%
+  group_by(katilimci) %>%
+  mutate(orneklem = ifelse(any(tolower(trimws(expName)) %in% tolower(surum_B_adi)) | max(deneme_no) > ortak_deneme, "B", "A")) %>%
+  ungroup() %>%
+  mutate(orneklem_c = ifelse(orneklem == "B", 0.5, -0.5))
+
+# Katılımcı cinsiyeti: "Kadın"/"K" ve "Erkek"/"E" yazımları birleştirilir; diğerleri NA
+d_tum$Cinsiyet2 <- factor(case_when(
+  grepl("^(k|f)", tolower(trimws(d_tum$Cinsiyet))) ~ "Kad\u0131n",
+  grepl("^(e|m)", tolower(trimws(d_tum$Cinsiyet))) ~ "Erkek",
+  TRUE ~ NA_character_), levels = c("Kad\u0131n", "Erkek"))
+
+# Kendi bildirdiği tanı: "tanı yok" listesi dışında bir şey yazan katılımcılar tani_var = TRUE
+if ("Norolojik_Psikiyatrik_Tani" %in% names(d_tum)) {
+  d_tum$tani_ham <- trimws(as.character(d_tum$Norolojik_Psikiyatrik_Tani))
+} else {
+  d_tum$tani_ham <- NA_character_
+  cat("\n\nUYARI: Veride Norolojik_Psikiyatrik_Tani s\u00fctunu yok; kimse tan\u0131 bildirmi\u015f say\u0131lmad\u0131.\n\n")
+}
+d_tum <- d_tum %>%
+  group_by(katilimci) %>%
+  mutate(tani_ham = dplyr::first(tani_ham[!is.na(tani_ham) & tani_ham != ""], default = NA_character_)) %>%
+  ungroup() %>%
+  mutate(tani_var = !is.na(tani_ham) & !(tr_kucuk(tani_ham) %in% tr_kucuk(tani_yok)))
+
+# Sınıflamayı kontrol etmek için: yazılan yanıtlar ve tanı sayılıp sayılmadığı (yalnızca bu rapor için)
+d_tum %>% distinct(orneklem, katilimci, tani_ham, tani_var) %>%
+  count(orneklem, Yanit = tani_ham, Tani_sayildi = tani_var) %>%
+  kable(caption = "Kendi bildirdi\u011fi tan\u0131: yan\u0131tlar ve s\u0131n\u0131flama (NA = bo\u015f)")
+
+d_tum %>% group_by(orneklem) %>%
+  summarise(Katilimci = n_distinct(katilimci), Deneme = n(),
+            Katilimci_basina_deneme = Deneme / Katilimci) %>%
+  kable(caption = "S\u00fcr\u00fcmlere g\u00f6re ham veri", digits = 1)
+```
+
+## Dışlama
+
+```{r dislama}
+kat_kontrol <- d_tum %>%
+  group_by(orneklem, katilimci) %>%
+  summarise(n_deneme = n(),
+            yanitsiz_oran = mean(yanitsiz),
+            uzun_dogruluk = mean(dogru[sure_c > 0 & !yanitsiz]),
+            farkli_tus = n_distinct(yanit[!yanitsiz]),
+            tani_var = any(tani_var),
+            .groups = "drop") %>%
+  mutate(neden = case_when(
+    yanitsiz_oran > max_yanitsiz                       ~ "Yan\u0131ts\u0131z deneme > %20",
+    is.na(uzun_dogruluk) | uzun_dogruluk <= min_uzun_dogruluk ~ "Uzun sunumda do\u011fruluk \u2264 \u015fans",
+    farkli_tus <= 1                                    ~ "T\u00fcm denemelerde ayn\u0131 tu\u015f",
+    tani_dislama & tani_var                            ~ "Tan\u0131 bildirdi",
+    TRUE ~ NA_character_))
+
+dislanan <- kat_kontrol %>% filter(!is.na(neden))
+kable(dislanan, digits = 3, caption = "D\u0131\u015flanan kat\u0131l\u0131mc\u0131lar")
+
+d <- d_tum %>%
+  filter(!katilimci %in% dislanan$katilimci) %>%
+  mutate(rt_kisa = !yanitsiz & !is.na(rt) & rt < rt_alt)
+
+dislama_ozeti <- d_tum %>% distinct(orneklem, katilimci) %>% count(orneklem, name = "Ham_N") %>%
+  left_join(dislanan %>% count(orneklem, name = "Dislanan"), by = "orneklem") %>%
+  left_join(d %>% group_by(orneklem) %>%
+              summarise(Analiz_N = n_distinct(katilimci),
+                        Yanitsiz_deneme = sum(yanitsiz), RT_kisa_deneme = sum(rt_kisa),
+                        Kalan_deneme = sum(!yanitsiz & !rt_kisa)), by = "orneklem") %>%
+  mutate(Dislanan = coalesce(Dislanan, 0L))
+kable(dislama_ozeti, caption = "D\u0131\u015flama \u00f6zeti (s\u00fcr\u00fcm ba\u015f\u0131na)")
+kat_kontrol %>% filter(is.na(neden) | neden == "Tan\u0131 bildirdi") %>%
+  count(orneklem, tani_var, name = "Katilimci") %>%
+  kable(caption = if (tani_dislama) "Tan\u0131 bildirenler (TRUE) bu raporda DI\u015eLANDI" else
+          "Tan\u0131 bildirenler (TRUE) ana analizlerde; raporun sonunda onlars\u0131z duyarl\u0131l\u0131k analizi var")
+sonuclar$Dislama_ozeti <- dislama_ozeti
+sonuclar$Dislanan <- dislanan
+
+d <- d %>% filter(!yanitsiz, !rt_kisa)   # deneme düzeyi dışlamalar
+dB <- d %>% filter(orneklem == "B")
+dA <- d %>% filter(orneklem == "A")
+dO <- d %>% filter(ortak)                 # ortak ilk 32 deneme (A'da tümü)
+```
+
+## Dışlama sonrası demografik özellikler
+
+```{r demografik_dislama_sonrasi}
+library(table1)
+demo_son <- d %>%
+  distinct(katilimci, .keep_all = TRUE) %>%
+  transmute(
+    Calisma  = factor(ifelse(orneklem == "B", "\u00c7al\u0131\u015fma 2", "\u00c7al\u0131\u015fma 1"),
+                      levels = c("\u00c7al\u0131\u015fma 1", "\u00c7al\u0131\u015fma 2")),
+    Yas      = suppressWarnings(as.numeric(Yas)),
+    Cinsiyet = Cinsiyet2,
+    Bolum    = droplevels(bolum_grup(Bolum)),
+    Sinif    = droplevels(sinif_grup(Sinif)))
+label(demo_son$Yas)      <- "Ya\u015f"
+label(demo_son$Cinsiyet) <- "Cinsiyet"
+label(demo_son$Bolum)    <- "B\u00f6l\u00fcm"
+
+# Gruplamayı kontrol etmek için: ham bölüm adları ve atandıkları grup
+ham_demo <- distinct(d, katilimci, .keep_all = TRUE)
+print(table(Ham = ham_demo$Bolum, Grup = demo_son$Bolum, useNA = "ifany"))
+print(table(Ham = ham_demo$Sinif, Grup = demo_son$Sinif, useNA = "ifany"))
+label(demo_son$Sinif)    <- "S\u0131n\u0131f"
+
+# Tamamen boş sütunları tablodan çıkar (örneğin Sınıf henüz toplanmadıysa)
+tablo_degiskenleri <- c("Yas", "Cinsiyet", "Bolum", "Sinif")
+tablo_degiskenleri <- tablo_degiskenleri[sapply(demo_son[tablo_degiskenleri], function(x) any(!is.na(x)))]
+
+gosterim <- function(x) {
+  with(stats.apply.rounding(stats.default(x), digits = 3),
+       c("", "Ort (SS)" = sprintf("%s (%s)", MEAN, SD),
+         "Aral\u0131k" = sprintf("%s \u2013 %s", MIN, MAX)))
+}
+table1(as.formula(paste("~", paste(tablo_degiskenleri, collapse = " + "), "| Calisma")),
+       data = demo_son, render.continuous = gosterim, overall = "Toplam")
+```
+
+## Katılımcı düzeyi ölçek puanları
+
+Keşifsel modellerde ölçek puanları, analiz edilen örneklemin katılımcıları arasında z puanına çevrilir.
+
+```{r olcekler}
+olcek_sut <- intersect(c(kaygi_olc, odul_olc, tehdit_olc, psik_olc, "PDO_Dovus",
+                         "BISBAS_BAS_EglenceAray", "BISBAS_BAS_Durtu"), names(d))
+kat <- d %>% group_by(katilimci) %>%
+  summarise(orneklem = first(orneklem), Yas = suppressWarnings(as.numeric(first(Yas))),
+            Cinsiyet2 = first(Cinsiyet2), across(all_of(olcek_sut), first), .groups = "drop")
+kat %>% group_by(orneklem) %>%
+  summarise(across(all_of(olcek_sut), list(Ort = ~ mean(.x, na.rm = TRUE), SS = ~ sd(.x, na.rm = TRUE)))) %>%
+  pivot_longer(-orneklem) %>% pivot_wider(names_from = orneklem, values_from = value) %>%
+  kable(digits = 2, caption = "\u00d6l\u00e7ek madde ortalamalar\u0131 (s\u00fcr\u00fcme g\u00f6re)")
+
+# Güvenirlik: dışlama sonrası kalan katılımcılarla, her çalışma için ayrı (ters maddeler çevrilerek)
+guv_anahtar <- list(
+  BISBAS = list(ters = setdiff(1:24, c(2, 22)),
+                alt = list(BIS = c(2, 8, 13, 16, 19, 22, 24), BAS_OdulDuyarl = c(4, 7, 14, 18, 23),
+                           BAS_EglenceAray = c(5, 10, 15, 20), BAS_Durtu = c(3, 9, 12, 21))),
+  LEVENSON = list(ters = c(3, 7, 10, 13, 15, 21, 26),
+                  alt = list(Birincil = c(2, 4, 7, 9, 11, 12, 13, 15, 17, 19, 21, 22, 23, 24, 25, 26),
+                             Ikincil = c(1, 3, 5, 6, 8, 10, 14, 16, 18, 20))),
+  PDO = list(ters = integer(0),
+             alt = list(DIS = c(2, 11, 15, 16, 19, 22, 24), DAS = c(5, 13, 17, 23, 26),
+                        Dovus = c(3, 9, 10, 18, 25), Kac = c(1, 7, 8, 21, 27), Don = c(4, 6, 12, 14, 20))))
+alfa_f <- function(m) {
+  m <- m[complete.cases(m), , drop = FALSE]; k <- ncol(m)
+  if (nrow(m) < 3 || k < 2) return(NA_real_)
+  k / (k - 1) * (1 - sum(apply(m, 2, var)) / var(rowSums(m)))
+}
+omega_f <- function(m) {
+  m <- m[complete.cases(m), , drop = FALSE]
+  if (nrow(m) < 10 || ncol(m) < 3 || !requireNamespace("psych", quietly = TRUE)) return(NA_real_)
+  tryCatch(suppressWarnings(suppressMessages(psych::omega(m, nfactors = 1, plot = FALSE)$omega.tot)),
+           error = function(e) NA_real_)
+}
+kat_madde <- d %>% distinct(katilimci, .keep_all = TRUE)
+guv <- map_dfr(split(kat_madde, kat_madde$orneklem), function(kd) {
+  imap_dfr(guv_anahtar, function(a, o) {
+    sut <- grep(paste0("^", o, "_m[0-9]+$"), names(kd), value = TRUE)
+    m <- sapply(sut, function(x) suppressWarnings(as.numeric(kd[[x]])))
+    m <- matrix(m, nrow = nrow(kd), dimnames = list(NULL, sub(paste0("^", o, "_m"), "", sut)))
+    ters <- intersect(as.character(a$ters), colnames(m))
+    if (length(ters) > 0) m[, ters] <- 5 - m[, ters]
+    sec <- function(it) m[, intersect(as.character(it), colnames(m)), drop = FALSE]
+    tibble(orneklem = kd$orneklem[1], olcek = o, alt_olcek = names(a$alt), madde_sayisi = lengths(a$alt),
+           n = sapply(a$alt, function(it) sum(complete.cases(sec(it)))),
+           cronbach_alfa = sapply(a$alt, function(it) alfa_f(sec(it))),
+           mcdonald_omega = sapply(a$alt, function(it) omega_f(sec(it))))
+  })
+})
+kable(guv, digits = 2, caption = "\u00d6l\u00e7ek g\u00fcvenirli\u011fi (d\u0131\u015flama sonras\u0131, \u00e7al\u0131\u015fmaya g\u00f6re)")
+sonuclar$Guvenirlik <- guv
+```
+
+### Makale tablosu: ölçek betimselleri ve güvenirlik
+
+Her çalışma için ayrı tablo (Tablo 1): alt ölçek, madde sayısı, ortalama, SS, α ve ω; hepsi dışlama sonrası kalan katılımcılarla.
+
+```{r olcek_makale_tablosu}
+olcek_tablosu <- map_dfr(split(kat, kat$orneklem), function(k) {
+  tibble(orneklem = k$orneklem[1], sutun = olcek_sut,
+         N = sapply(olcek_sut, function(v) sum(!is.na(k[[v]]))),
+         Ort = sapply(olcek_sut, function(v) mean(k[[v]], na.rm = TRUE)),
+         SS = sapply(olcek_sut, function(v) sd(k[[v]], na.rm = TRUE)))
+}) %>%
+  left_join(guv %>% mutate(sutun = paste(olcek, alt_olcek, sep = "_")) %>%
+              select(orneklem, sutun, madde_sayisi, cronbach_alfa, mcdonald_omega),
+            by = c("orneklem", "sutun")) %>%
+  mutate(Calisma = ifelse(orneklem == "B", "\u00c7al\u0131\u015fma 2", "\u00c7al\u0131\u015fma 1")) %>%
+  select(Calisma, Alt_olcek = sutun, Madde = madde_sayisi, N, Ort, SS, Alfa = cronbach_alfa, Omega = mcdonald_omega) %>%
+  arrange(Calisma, Alt_olcek)
+kable(olcek_tablosu, digits = 2, caption = "Tablo 1 i\u00e7in: \u00f6l\u00e7ek betimselleri ve g\u00fcvenirlik (\u00e7al\u0131\u015fmaya g\u00f6re)")
+sonuclar$Tablo1_olcekler <- olcek_tablosu
+```
+
+# Betimsel
+
+```{r betimsel}
+betim <- d %>%
+  group_by(orneklem, katilimci, sure, duygu) %>% summarise(dogruluk = mean(dogru), .groups = "drop") %>%
+  group_by(orneklem, sure, duygu) %>%
+  summarise(N = n(), Ort = mean(dogruluk), SH = sd(dogruluk) / sqrt(N), .groups = "drop")
+kable(betim %>% mutate(duygu = duygu_tr[as.character(duygu)]), digits = 3,
+      caption = "Do\u011fruluk: s\u00fcr\u00fcm \u00d7 s\u00fcre \u00d7 duygu (kat\u0131l\u0131mc\u0131 ortalamalar\u0131)")
+sonuclar$Betimsel_dogruluk <- betim
+
+ggplot(betim, aes(duygu, Ort, colour = sure, group = sure)) +
+  geom_point(position = position_dodge(.3), size = 2.5) +
+  geom_errorbar(aes(ymin = Ort - 1.96 * SH, ymax = Ort + 1.96 * SH), width = .15,
+                position = position_dodge(.3)) +
+  geom_hline(yintercept = .25, linetype = 2, colour = "grey50") +
+  scale_x_discrete(labels = duygu_tr) + facet_wrap(~ orneklem, labeller = label_both) +
+  labs(x = NULL, y = "Do\u011fruluk (\u00b1 %95 GA)", colour = "S\u00fcre") + theme_minimal()
+
+rt_betim <- d %>% filter(dogru == 1) %>%
+  group_by(orneklem, sure, duygu) %>%
+  summarise(N_deneme = n(), RT_medyan = median(rt, na.rm = TRUE), .groups = "drop")
+kable(rt_betim %>% mutate(duygu = duygu_tr[as.character(duygu)]), digits = 3,
+      caption = "Do\u011fru yan\u0131tlarda tepki s\u00fcresi (sn); s\u00fcre ko\u015fullar\u0131 aras\u0131nda kar\u015f\u0131la\u015ft\u0131r\u0131lmaz")
+sonuclar$Betimsel_RT <- rt_betim
+```
+
+# Çalışma 1: Görsellerin geçerliliği
+
+## Ç1a: Görsellerin şansın üzerinde tanınması
+
+Her görsel ve süre için tanınma oranı, Wilson %95 GA ve şansa (.25) karşı tek yönlü kesin binom testi. Holm düzeltmesi tüm görsel × süre hücreleri içinde uygulanır.
+
+```{r c1_gorsel}
+c1_gorsel <- dA %>% group_by(uyaran, emotion, model_sex, sure) %>%
+  summarise(N_deneme = n(), Dogru = sum(dogru), .groups = "drop") %>%
+  mutate(Oran = Dogru / N_deneme,
+         GA_alt = wilson(Dogru, N_deneme)[, 1], GA_ust = wilson(Dogru, N_deneme)[, 2],
+         p = map2_dbl(Dogru, N_deneme, ~ binom.test(.x, .y, p = 0.25, alternative = "greater")$p.value),
+         p_Holm = p.adjust(p, "holm"),
+         Sanstan_yuksek = p_Holm < .05,
+         Lopez_2017 = if (length(lopez_norm) > 0) unname(lopez_norm[uyaran]) else NA_real_) %>%
+  arrange(emotion, uyaran, sure)
+kable(c1_gorsel, digits = 3, caption = "\u00c7al\u0131\u015fma 1: g\u00f6rsel \u00d7 s\u00fcre tan\u0131nma oranlar\u0131")
+cat(sum(c1_gorsel$Sanstan_yuksek), "/", nrow(c1_gorsel),
+    "g\u00f6rsel \u00d7 s\u00fcre h\u00fccresi \u015fanstan anlaml\u0131 bi\u00e7imde y\u00fcksek (Holm).\n")
+sonuclar$C1a_gorsel <- c1_gorsel
+
+```
+
+## Ç1b: Lopez ve ark. (2017) normlarıyla karşılaştırma
+
+```{r c1_lopez}
+c1_uzun <- c1_gorsel %>% filter(grepl("^Uzun", sure), !is.na(Lopez_2017))
+if (nrow(c1_uzun) >= 5) {
+  sp <- suppressWarnings(cor.test(c1_uzun$Oran, c1_uzun$Lopez_2017, method = "spearman"))
+  c1_lopez <- tibble(Gorsel_sayisi = nrow(c1_uzun), Spearman_rho = unname(sp$estimate), p = sp$p.value,
+                     Ort_fark = mean(c1_uzun$Oran - c1_uzun$Lopez_2017))
+  print(kable(c1_lopez, digits = 3, caption = "Uzun sunumda tan\u0131nma oran\u0131 ile Lopez normlar\u0131"))
+  sonuclar$C1b_Lopez <- c1_lopez
+} else cat("Lopez normlar\u0131 girilmemi\u015f (Ayarlar: lopez_norm); kar\u015f\u0131la\u015ft\u0131rma atland\u0131.\n")
+```
+
+## Ç1c: Etki büyüklükleri ve karışıklıklar
+
+Çalışma 2'deki modellerin aynıları. Sonuçlar Çalışma 2 için etki büyüklüğü kestirimi olarak raporlanır.
+
+```{r c1_etki, results='asis'}
+kA <- dA %>% group_by(katilimci) %>%
+  summarise(kisa = mean(dogru[sure_c < 0]), uzun = mean(dogru[sure_c > 0]),
+            tehdit = mean(dogru[tehdit_c > 0]), tehditsiz = mean(dogru[tehdit_c < 0]), .groups = "drop")
+dz_ga <- function(tab) {   # dz için yaklaşık %95 GA
+  se <- sqrt(1 / tab$n + tab$dz^2 / (2 * tab$n))
+  mutate(tab, dz_alt = dz - 1.96 * se, dz_ust = dz + 1.96 * se)
+}
+c1_dz <- bind_rows(eslestirilmis(kA$uzun, kA$kisa, "S\u00fcre: uzun - k\u0131sa"),
+                   eslestirilmis(kA$tehdit, kA$tehditsiz, "Tehdit: tehdit - tehdit i\u00e7ermeyen")) %>% dz_ga()
+print(kable(c1_dz, digits = 3, caption = "\u00c7al\u0131\u015fma 1: kat\u0131l\u0131mc\u0131 d\u00fczeyinde etkiler ve dz"))
+sonuclar$C1c_dz <- c1_dz
+
+if (n_distinct(dA$katilimci) >= 10) {
+  m_A <- glmm(c("dogru ~ sure_c * tehdit_c + (1 + sure_c | katilimci) + (1 + sure_c | uyaran)",
+                "dogru ~ sure_c * tehdit_c + (1 + sure_c | katilimci) + (1 | uyaran)",
+                "dogru ~ sure_c * tehdit_c + (1 | katilimci) + (1 | uyaran)"), dA)
+  sonuclar$C1c_model_dogruluk <- or_tablo(m_A, "\u00c7al\u0131\u015fma 1: do\u011fruluk ~ s\u00fcre \u00d7 tehdit")
+  m_A3 <- glmm(c("tehdit_etiketi ~ sure_c + (1 + sure_c | katilimci) + (1 | uyaran)",
+                 "tehdit_etiketi ~ sure_c + (1 | katilimci) + (1 | uyaran)"), dA %>% filter(tehdit_c < 0))
+  sonuclar$C1c_model_tehdit_etiketi <- or_tablo(m_A3, "\u00c7al\u0131\u015fma 1: tehdit etiketi ~ s\u00fcre (tehdit i\u00e7ermeyen duru\u015flar)")
+}
+
+c1_kar <- dA %>% count(sure, duygu, yanit) %>% group_by(sure, duygu) %>% mutate(oran = n / sum(n)) %>% ungroup() %>%
+  mutate(duygu = duygu_tr[as.character(duygu)], yanit = duygu_tr[as.character(yanit)])
+print(kable(c1_kar %>% select(-n) %>% pivot_wider(names_from = yanit, values_from = oran, values_fill = 0) %>%
+              arrange(sure, duygu), digits = 3, caption = "\u00c7al\u0131\u015fma 1: kar\u0131\u015f\u0131kl\u0131k matrisi"))
+sonuclar$C1c_karisiklik <- c1_kar
+karisiklik_sekli(dA, paste0("Figure_confusion_Study1", dosya_eki, ".png"))
+```
+
+## Ek karşılaştırma: iki çalışmanın denkliği (TOST)
+
+Çalışma 1 ile Çalışma 2'nin ilk 32 denemesi genel doğrulukta ± `r tost_sinir * 100` yüzde puan sınırıyla karşılaştırılır.
+
+```{r tost}
+kO <- dO %>% group_by(orneklem, katilimci) %>% summarise(dogruluk = mean(dogru), .groups = "drop")
+t_tost <- if (all(c("A", "B") %in% kO$orneklem))
+  tost_welch(kO$dogruluk[kO$orneklem == "A"], kO$dogruluk[kO$orneklem == "B"], tost_sinir) else tibble()
+kable(t_tost, digits = 4, caption = "Genel do\u011fruluk, ilk 32 deneme: \u00c7al\u0131\u015fma 1 - \u00c7al\u0131\u015fma 2 (TOST, %90 GA)")
+sonuclar$TOST <- t_tost
+```
+
+```{r c2_on_kontrol, include=FALSE}
+# Ön analizler (veri bütünlüğü, demografi, genel doğruluk) en az 3 katılımcıyla çalışır;
+# böylece veri toplanırken de izlenebilir
+c2_on_var <- n_distinct(dB$katilimci) >= 3
+knitr::opts_chunk$set(eval = c2_on_var)
+```
+
+# Çalışma 2: Ön analizler
+
+`r if (!c2_on_var) "**Çalışma 2'de henüz en az 3 katılımcı yok; ön analizler atlandı.**"`
+
+## Veri bütünlüğü
+
+Her katılımcının 256 denemeyi tamamlayıp tamamlamadığı (deneme düzeyi dışlamalardan önce). Eksik denemesi olan katılımcılar analizde kalır, ama burada raporlanır.
+
+```{r c2_butunluk}
+c2_tam_sayi <- 256
+c2_butunluk <- kat_kontrol %>% filter(orneklem == "B") %>%
+  mutate(Eksik = n_deneme < c2_tam_sayi, Dislandi = !is.na(neden))
+cat("\u00c7al\u0131\u015fma 2: toplam", nrow(c2_butunluk), "kat\u0131l\u0131mc\u0131;",
+    sum(c2_butunluk$Eksik), "kat\u0131l\u0131mc\u0131n\u0131n deneme say\u0131s\u0131", c2_tam_sayi, "alt\u0131nda;",
+    sum(c2_butunluk$Dislandi), "kat\u0131l\u0131mc\u0131 d\u0131\u015fland\u0131.\n")
+kable(c2_butunluk %>% filter(Eksik | Dislandi), digits = 3,
+      caption = "\u00c7al\u0131\u015fma 2: eksik denemeli ya da d\u0131\u015flanan kat\u0131l\u0131mc\u0131lar")
+
+# Yanıtsız deneme oranı bloklara göre (yorgunluk kontrolü; dışlama sonrası katılımcılar)
+d_tum %>% filter(orneklem == "B", !katilimci %in% dislanan$katilimci) %>%
+  group_by(tekrar) %>% summarise(Deneme = n(), Yanitsiz_oran = mean(yanitsiz)) %>%
+  kable(digits = 3, caption = "\u00c7al\u0131\u015fma 2: bloklara g\u00f6re yan\u0131ts\u0131z deneme oran\u0131")
+sonuclar$C2_butunluk <- c2_butunluk
+```
+
+## Demografik özellikler ve iki çalışmanın karşılaştırılması
+
+```{r c2_demografi}
+demo_c2 <- demo_son %>% filter(Calisma == "\u00c7al\u0131\u015fma 2") %>% droplevels()
+table1(as.formula(paste("~", paste(tablo_degiskenleri, collapse = " + "))),
+       data = demo_c2, render.continuous = gosterim)
+
+# İki çalışmanın örneklemleri karşılaştırılabilir mi? (yaş: Welch t; cinsiyet ve bölüm: Fisher kesin testi)
+karsilastir <- function(v) {
+  x <- demo_son[[v]]; g <- demo_son$Calisma
+  ok <- !is.na(x)
+  if (nlevels(droplevels(g[ok])) < 2) return(tibble())
+  if (is.numeric(x)) {
+    tt <- t.test(x[ok] ~ g[ok])
+    tibble(Degisken = v, Test = "Welch t", Istatistik = unname(tt$statistic), p = tt$p.value)
+  } else {
+    tb <- table(g[ok], droplevels(x[ok]))
+    if (ncol(tb) < 2) return(tibble())
+    tibble(Degisken = v, Test = "Fisher kesin testi", Istatistik = NA_real_, p = fisher.test(tb)$p.value)
+  }
+}
+c2_demo_karsilastirma <- map_dfr(intersect(c("Yas", "Cinsiyet", "Bolum"), tablo_degiskenleri), karsilastir)
+kable(c2_demo_karsilastirma, digits = 3, caption = "\u00c7al\u0131\u015fma 1 ile \u00c7al\u0131\u015fma 2'nin demografik kar\u015f\u0131la\u015ft\u0131rmas\u0131")
+sonuclar$C2_demografi_karsilastirma <- c2_demo_karsilastirma
+```
+
+## Genel doğruluk ve ölçekler arası ilişkiler
+
+```{r c2_genel}
+kB_genel <- dB %>% group_by(katilimci) %>% summarise(dogruluk = mean(dogru), .groups = "drop")
+tt_sans <- t.test(kB_genel$dogruluk, mu = 0.25, alternative = "greater")
+c2_genel <- tibble(N = nrow(kB_genel), Ort = mean(kB_genel$dogruluk), SS = sd(kB_genel$dogruluk),
+                   Min = min(kB_genel$dogruluk), Maks = max(kB_genel$dogruluk),
+                   t_sans = unname(tt_sans$statistic), sd = unname(tt_sans$parameter), p = tt_sans$p.value,
+                   Kalan_deneme = nrow(dB))
+kable(c2_genel, digits = 3, caption = "\u00c7al\u0131\u015fma 2: kat\u0131l\u0131mc\u0131 ba\u015f\u0131na genel do\u011fruluk (\u015fans = .25)")
+sonuclar$C2_genel_dogruluk <- c2_genel
+
+# Ölçekler arası Pearson korelasyonları (Çalışma 2)
+katB <- kat %>% filter(orneklem == "B") %>% select(all_of(olcek_sut))
+c2_kor <- as.data.frame(round(cor(katB, use = "pairwise.complete.obs"), 2))
+kable(c2_kor, caption = "\u00c7al\u0131\u015fma 2: \u00f6l\u00e7ekler aras\u0131 korelasyonlar (Pearson r)")
+sonuclar$C2_olcek_korelasyon <- tibble(Olcek = rownames(c2_kor), c2_kor)
+```
+
+```{r c2_kontrol, include=FALSE, eval=TRUE}
+# Çalışma 2'de en az 10 katılımcı yoksa Çalışma 2 bölümleri çalıştırılmaz
+c2_var <- n_distinct(dB$katilimci) >= 10
+knitr::opts_chunk$set(eval = c2_var)
+```
+
+`r if (!c2_var) "**Çalışma 2'de henüz yeterli veri (en az 10 katılımcı) yok; aşağıdaki Çalışma 2 bölümleri atlandı.**"`
+
+# Çalışma 2: Ana sorular
+
+## AS1 ve AS2: Süre ve tehdit
+
+`dogru ~ sure_c * tehdit_c`; önce hem katılımcıda hem görselde rastgele süre eğimiyle kurulur, böylece süre etkisi bu 16 görselin ötesine genellenebilir. Süre: kısa = −0.5, uzun = +0.5; tehdit: tehdit içermeyen = −0.5, tehdit = +0.5. OR > 1 için süre terimi uzun sunum lehine, tehdit terimi tehdit içeren duruşlar lehinedir. AS2b beklentisi etkileşimin OR < 1 olmasıdır.
+
+```{r as1_as2, results='asis'}
+m_as12 <- glmm(c("dogru ~ sure_c * tehdit_c + (1 + sure_c | katilimci) + (1 + sure_c | uyaran)",
+                 "dogru ~ sure_c * tehdit_c + (1 + sure_c | katilimci) + (1 | uyaran)",
+                 "dogru ~ sure_c * tehdit_c + (1 | katilimci) + (1 | uyaran)"), dB)
+t_as12 <- or_tablo(m_as12, "AS1 ve AS2: do\u011fruluk ~ s\u00fcre \u00d7 tehdit (\u00c7al\u0131\u015fma 2)")
+```
+
+Duygu bazında süre etkileri:
+
+```{r as1_duygu, results='asis'}
+dB$sure_f <- factor(dB$sure_c, labels = c("Kisa", "Uzun"))
+m_duygu <- glmm(c("dogru ~ sure_f * duygu + (1 + sure_c | katilimci) + (1 | uyaran)",
+                  "dogru ~ sure_f * duygu + (1 | katilimci) + (1 | uyaran)"), dB)
+em_duygu <- emmeans(m_duygu, ~ sure_f | duygu)
+t_sure_duygu <- as_tibble(summary(contrast(em_duygu, "revpairwise"), type = "response", infer = TRUE)) %>%
+  mutate(duygu = duygu_tr[as.character(duygu)]) %>% holm()
+print(kable(t_sure_duygu, digits = 3, caption = "Duygu baz\u0131nda s\u00fcre etkisi (OR, uzun / k\u0131sa); Holm duygu i\u00e7inde"))
+t_duygu_tahmin <- as_tibble(summary(em_duygu, type = "response")) %>% mutate(duygu = duygu_tr[as.character(duygu)])
+print(kable(t_duygu_tahmin, digits = 3, caption = "Model tahmini do\u011fruluk"))
+print(kable(as.data.frame(Anova(m_duygu, type = 3)), digits = 3, caption = "S\u00fcre \u00d7 duygu, tip 3 Wald \u03c7\u00b2"))
+sonuclar$AS12_model <- t_as12
+sonuclar$AS1_duygu_sure <- t_sure_duygu
+```
+
+Destekleyici katılımcı düzeyi testler:
+
+```{r as12_destek}
+kB <- dB %>% group_by(katilimci) %>%
+  summarise(kisa = mean(dogru[sure_c < 0]), uzun = mean(dogru[sure_c > 0]),
+            tehdit = mean(dogru[tehdit_c > 0]), tehditsiz = mean(dogru[tehdit_c < 0]),
+            sure_etkisi_tehdit    = mean(dogru[sure_c > 0 & tehdit_c > 0]) - mean(dogru[sure_c < 0 & tehdit_c > 0]),
+            sure_etkisi_tehditsiz = mean(dogru[sure_c > 0 & tehdit_c < 0]) - mean(dogru[sure_c < 0 & tehdit_c < 0]),
+            .groups = "drop")
+t_destek <- bind_rows(
+  eslestirilmis(kB$uzun, kB$kisa, "AS1: uzun - k\u0131sa"),
+  eslestirilmis(kB$tehdit, kB$tehditsiz, "AS2a: tehdit - tehdit i\u00e7ermeyen"),
+  eslestirilmis(kB$sure_etkisi_tehditsiz, kB$sure_etkisi_tehdit,
+                "AS2b: s\u00fcre etkisi, tehdit i\u00e7ermeyen - tehdit"))
+kable(t_destek, digits = 3, caption = "Destekleyici e\u015fle\u015ftirilmi\u015f testler (\u00c7al\u0131\u015fma 2)")
+sonuclar$AS_destek <- t_destek
+```
+
+## AS3a: Belirsizlik ve tehdit yorumu
+
+Tehdit içermeyen duruşlarda (mutluluk, üzüntü) "korku" ya da "öfke" yanıtı. Beklenti: süre terimi OR < 1 (uzun sunumda daha az tehdit etiketi).
+
+```{r as3a, results='asis'}
+dB_nt <- dB %>% filter(tehdit_c < 0)
+m_as3a <- glmm(c("tehdit_etiketi ~ sure_c + (1 + sure_c | katilimci) + (1 + sure_c | uyaran)",
+                 "tehdit_etiketi ~ sure_c + (1 + sure_c | katilimci) + (1 | uyaran)",
+                 "tehdit_etiketi ~ sure_c + (1 | katilimci) + (1 | uyaran)"), dB_nt)
+t_as3a <- or_tablo(m_as3a, "AS3a: tehdit etiketi ~ s\u00fcre, tehdit i\u00e7ermeyen duru\u015flar (\u00c7al\u0131\u015fma 2)")
+
+k3 <- dB_nt %>% group_by(katilimci) %>%
+  summarise(kisa = mean(tehdit_etiketi[sure_c < 0]), uzun = mean(tehdit_etiketi[sure_c > 0]))
+t_as3a_destek <- eslestirilmis(k3$kisa, k3$uzun, "AS3a: tehdit etiketi oran\u0131, k\u0131sa - uzun")
+print(kable(t_as3a_destek, digits = 3))
+
+# Karşılaştırma için: hataların içinde tehdit etiketinin payı
+t_hata_payi <- dB_nt %>% filter(dogru == 0) %>% group_by(sure) %>%
+  summarise(Hata = n(), Tehdit_etiketi_payi = mean(tehdit_etiketi))
+print(kable(t_hata_payi, digits = 3, caption = "Tehdit i\u00e7ermeyen duru\u015flarda hatalar\u0131n tehdit etiketi pay\u0131 (\u015fans: 2/3)"))
+sonuclar$AS3a_model <- t_as3a
+sonuclar$AS3a_destek <- bind_rows(t_as3a_destek)
+```
+
+## AS3b: Duyarlılık (Hu) ve etiket kullanımı
+
+Hu, her katılımcı, duygu ve süre için isabet² / (gösterim sayısı × etiketin kullanım sayısı); analizden önce arcsin(√Hu).
+
+```{r hu}
+hu_hesapla <- function(veri) {
+  veri %>%
+    group_by(orneklem, katilimci, sure, sure_c) %>%
+    group_modify(~ {
+      map_dfr(names(duygu_tr), function(e) {
+        gosterim <- sum(.x$emotion == e); kullanim <- sum(.x$yanit == e); isabet <- sum(.x$emotion == e & .x$yanit == e)
+        tibble(duygu = e, gosterim, kullanim, isabet,
+               Hu = ifelse(kullanim == 0 | gosterim == 0, 0, isabet^2 / (gosterim * kullanim)),
+               etiket_orani = kullanim / nrow(.x))
+      })
+    }) %>% ungroup() %>%
+    mutate(duygu = factor(duygu, levels = names(duygu_tr)), Hu_as = asin(sqrt(Hu)))
+}
+huB <- hu_hesapla(dB)
+huB %>% group_by(sure, duygu) %>%
+  summarise(Hu = mean(Hu), Etiket_orani = mean(etiket_orani), .groups = "drop") %>%
+  mutate(duygu = duygu_tr[as.character(duygu)]) %>%
+  kable(digits = 3, caption = "Ortalama Hu ve etiket kullan\u0131m oran\u0131 (\u00c7al\u0131\u015fma 2); e\u015fit kullan\u0131mda etiket oran\u0131 .25")
+```
+
+```{r as3b, results='asis'}
+huB$sure_f <- factor(huB$sure_c, labels = c("Kisa", "Uzun"))
+m_hu <- lmer(Hu_as ~ sure_f * duygu + (1 | katilimci), data = huB)
+a_hu <- as.data.frame(Anova(m_hu, type = 3, test.statistic = "F"))
+print(kable(a_hu, digits = 3, caption = "AS3b: arcsin(\u221aHu) ~ s\u00fcre \u00d7 duygu (Kenward-Roger F)"))
+t_hu_duygu <- as_tibble(summary(contrast(emmeans(m_hu, ~ sure_f | duygu), "revpairwise"), infer = TRUE)) %>%
+  mutate(duygu = duygu_tr[as.character(duygu)]) %>% holm()
+print(kable(t_hu_duygu, digits = 3, caption = "Duygu baz\u0131nda s\u00fcre etkisi, arcsin(\u221aHu), uzun - k\u0131sa"))
+
+m_etk <- lmer(etiket_orani ~ sure_f * duygu + (1 | katilimci), data = huB)
+a_etk <- as.data.frame(Anova(m_etk, type = 3, test.statistic = "F"))
+print(kable(a_etk, digits = 3, caption = "AS3b: etiket kullan\u0131m oran\u0131 ~ s\u00fcre \u00d7 etiket"))
+t_etk_duygu <- as_tibble(summary(contrast(emmeans(m_etk, ~ sure_f | duygu), "revpairwise"), infer = TRUE)) %>%
+  mutate(etiket = duygu_tr[as.character(duygu)]) %>% select(-duygu) %>% holm()
+print(kable(t_etk_duygu, digits = 3, caption = "Etiket baz\u0131nda s\u00fcre etkisi (oran fark\u0131, uzun - k\u0131sa)"))
+sonuclar$AS3b_Hu_anova <- tibble(Terim = rownames(a_hu), a_hu)
+sonuclar$AS3b_Hu_duygu <- t_hu_duygu
+sonuclar$AS3b_etiket_anova <- tibble(Terim = rownames(a_etk), a_etk)
+sonuclar$AS3b_etiket <- t_etk_duygu
+```
+
+## Ana testler: Holm düzeltmesi
+
+```{r as_holm}
+p_hu <- a_hu[grep("^sure_f$", rownames(a_hu)), grep("^Pr", names(a_hu))]
+as_aile <- bind_rows(
+  t_as12 %>% filter(Terim == "sure_c") %>% transmute(Soru = "AS1: s\u00fcre", Etki = OR, p),
+  t_as12 %>% filter(Terim == "tehdit_c") %>% transmute(Soru = "AS2a: tehdit", Etki = OR, p),
+  t_as12 %>% filter(Terim == "sure_c:tehdit_c") %>% transmute(Soru = "AS2b: s\u00fcre \u00d7 tehdit", Etki = OR, p),
+  t_as3a %>% filter(Terim == "sure_c") %>% transmute(Soru = "AS3a: tehdit etiketi ~ s\u00fcre", Etki = OR, p),
+  tibble(Soru = "AS3b: Hu s\u00fcre ana etkisi", Etki = NA_real_, p = p_hu)) %>%
+  mutate(Etki_turu = c("OR", "OR", "OR", "OR", "F testi"), p_Holm = p.adjust(p, "holm"))
+kable(as_aile, digits = 4, caption = "Ana sorular ailesi (\u00c7al\u0131\u015fma 2), Holm d\u00fczeltmeli")
+sonuclar$AS_Holm <- as_aile
+```
+
+## Kişi içi etkilerin güvenirliği
+
+Her katılımcının süre etkisi (uzun − kısa doğruluk) ve tehdit etiketi etkisi (kısa − uzun), tek ve çift tekrarlardan (bloklardan) ayrı ayrı hesaplanır. İki yarı arasındaki korelasyon Spearman-Brown ile tam uzunluğa düzeltilir. Bu değer, keşifsel kişilik ilişkilerinin üst sınırını da gösterir: bir farkın güvenirliği düşükse kişilikle ilişkisi de zayıf görünür.
+
+```{r guvenirlik}
+yari_etki <- function(veri, deger, kosul) {
+  veri %>% mutate(yari = ifelse(tekrar %% 2 == 1, "tek", "cift")) %>%
+    group_by(katilimci, yari) %>%
+    summarise(etki = mean(.data[[deger]][.data[[kosul]] > 0]) - mean(.data[[deger]][.data[[kosul]] < 0]),
+              .groups = "drop") %>%
+    pivot_wider(names_from = yari, values_from = etki)
+}
+sb <- function(r) 2 * r / (1 + r)
+guv_tab <- bind_rows(
+  yari_etki(dB, "dogru", "sure_c") %>% summarise(Etki = "S\u00fcre etkisi (do\u011fruluk, uzun - k\u0131sa)",
+                                                 r_yari = cor(tek, cift, use = "complete.obs")),
+  yari_etki(dB %>% filter(tehdit_c < 0) %>% mutate(ters_sure = -sure_c), "tehdit_etiketi", "ters_sure") %>%
+    summarise(Etki = "Tehdit etiketi etkisi (k\u0131sa - uzun)", r_yari = cor(tek, cift, use = "complete.obs")),
+  dB %>% mutate(yari = ifelse(tekrar %% 2 == 1, "tek", "cift")) %>% group_by(katilimci, yari) %>%
+    summarise(v = mean(dogru), .groups = "drop") %>% pivot_wider(names_from = yari, values_from = v) %>%
+    summarise(Etki = "Genel do\u011fruluk", r_yari = cor(tek, cift, use = "complete.obs"))) %>%
+  mutate(Spearman_Brown = sb(r_yari))
+kable(guv_tab, digits = 3, caption = "Tek-\u00e7ift tekrar g\u00fcvenirli\u011fi (\u00c7al\u0131\u015fma 2)")
+sonuclar$Kisi_ici_guvenirlik <- guv_tab
+```
+
+# Çalışma 2: İkincil sorular
+
+## İS1: Karışıklık örüntüleri
+
+```{r is1}
+karisiklik <- dB %>% count(sure, duygu, yanit) %>% group_by(sure, duygu) %>%
+  mutate(oran = n / sum(n)) %>% ungroup() %>%
+  mutate(duygu = duygu_tr[as.character(duygu)], yanit = duygu_tr[as.character(yanit)])
+karisiklik %>% select(-n) %>% pivot_wider(names_from = yanit, values_from = oran, values_fill = 0) %>%
+  arrange(sure, duygu) %>% kable(digits = 3, caption = "Kar\u0131\u015f\u0131kl\u0131k matrisi: sat\u0131r = g\u00f6sterilen duygu, s\u00fctun = yan\u0131t (\u00c7al\u0131\u015fma 2)")
+sonuclar$IS1_karisiklik <- karisiklik
+karisiklik_sekli(dB, paste0("Figure_confusion_Study2", dosya_eki, ".png"))
+
+ggplot(karisiklik, aes(yanit, duygu, fill = oran)) + geom_tile(colour = "white") +
+  geom_text(aes(label = sprintf("%.2f", oran)), size = 3) + facet_wrap(~ sure) +
+  scale_fill_gradient(low = "white", high = "steelblue") +
+  labs(x = "Yan\u0131t", y = "G\u00f6sterilen duygu", fill = "Oran") + theme_minimal()
+```
+
+Her duygu için en sık yanlış etiketin süreyle değişip değişmediği:
+
+```{r is1_model, results='asis'}
+baslica <- dB %>% filter(dogru == 0) %>% count(duygu, yanit) %>% group_by(duygu) %>% slice_max(n, n = 1, with_ties = FALSE) %>% ungroup()
+t_is1 <- map_dfr(seq_len(nrow(baslica)), function(i) {
+  e <- as.character(baslica$duygu[i]); y <- as.character(baslica$yanit[i])
+  dd <- dB %>% filter(emotion == e) %>% mutate(ilgili_yanlis = as.numeric(yanit == y))
+  cat("\n\n**", duygu_tr[e], " \u2192 ", duygu_tr[y], "**", sep = "")
+  m <- glmm(c("ilgili_yanlis ~ sure_c + (1 + sure_c | katilimci) + (1 | uyaran)",
+              "ilgili_yanlis ~ sure_c + (1 | katilimci) + (1 | uyaran)"), dd)
+  or_tablo(m, yazdir = FALSE) %>% filter(Terim == "sure_c") %>%
+    mutate(Karisiklik = paste(duygu_tr[e], "\u2192", duygu_tr[y]), .before = 1)
+}) %>% holm()
+print(kable(t_is1, digits = 3, caption = "\u0130S1: ba\u015fl\u0131ca kar\u0131\u015f\u0131kl\u0131klar ~ s\u00fcre (OR < 1: k\u0131sa sunumda daha s\u0131k)"))
+sonuclar$IS1_model <- t_is1
+```
+
+## İS2: Tekrar etkisi
+
+Tekrar (blok) 1–8, merkezlenmiş sürekli değişken.
+
+```{r is2, results='asis'}
+dB$tekrar_c <- dB$tekrar - mean(1:8)
+m_is2 <- glmm(c("dogru ~ sure_c * tekrar_c + (1 + sure_c | katilimci) + (1 | uyaran)",
+                "dogru ~ sure_c * tekrar_c + (1 | katilimci) + (1 | uyaran)"), dB)
+t_is2 <- or_tablo(m_is2, "\u0130S2: do\u011fruluk ~ s\u00fcre \u00d7 tekrar (\u00c7al\u0131\u015fma 2)") %>% filter(Terim != "(Intercept)") %>% holm()
+sonuclar$IS2_model <- t_is2
+
+dB %>% group_by(katilimci, tekrar, sure) %>% summarise(dogruluk = mean(dogru), .groups = "drop") %>%
+  group_by(tekrar, sure) %>% summarise(Ort = mean(dogruluk), SH = sd(dogruluk) / sqrt(n()), .groups = "drop") %>%
+  ggplot(aes(tekrar, Ort, colour = sure)) + geom_line() + geom_point() +
+  geom_errorbar(aes(ymin = Ort - 1.96 * SH, ymax = Ort + 1.96 * SH), width = .15) +
+  scale_x_continuous(breaks = 1:8) + labs(x = "Tekrar (blok)", y = "Do\u011fruluk", colour = "S\u00fcre") + theme_minimal()
+```
+
+## İS3: Model cinsiyeti ve görseller
+
+```{r is3, results='asis'}
+m_is3 <- glmm(c("dogru ~ sure_c * model_c + (1 + sure_c | katilimci) + (1 | uyaran)",
+                "dogru ~ sure_c * model_c + (1 | katilimci) + (1 | uyaran)"), dB)
+t_is3 <- or_tablo(m_is3, "\u0130S3: do\u011fruluk ~ s\u00fcre \u00d7 model cinsiyeti (B; model: kad\u0131n = \u22120.5, erkek = +0.5)") %>%
+  filter(Terim != "(Intercept)") %>% holm()
+sonuclar$IS3_model <- t_is3
+```
+
+Görsel düzeyinde tanınma oranları (Çalışma 2) ve Çalışma 1'deki oranlarla tutarlılık:
+
+```{r is3_gorsel}
+gorsel <- dB %>% group_by(uyaran, emotion, model_sex, sure) %>%
+  summarise(N_deneme = n(), Dogru = sum(dogru), .groups = "drop") %>%
+  mutate(Oran = Dogru / N_deneme, GA_alt = wilson(Dogru, N_deneme)[, 1],
+         GA_ust = wilson(Dogru, N_deneme)[, 2]) %>%
+  left_join(c1_gorsel %>% select(uyaran, sure, Oran_C1 = Oran), by = c("uyaran", "sure")) %>%
+  arrange(emotion, uyaran, sure)
+kable(gorsel, digits = 3, caption = "\u00c7al\u0131\u015fma 2: g\u00f6rsel baz\u0131nda tan\u0131nma oran\u0131 (Wilson %95 GA) ve \u00c7al\u0131\u015fma 1 oran\u0131")
+if (sum(complete.cases(gorsel$Oran, gorsel$Oran_C1)) >= 5)
+  cat("G\u00f6rsel \u00d7 s\u00fcre oranlar\u0131n\u0131n iki \u00e7al\u0131\u015fma aras\u0131ndaki Spearman korelasyonu:",
+      round(cor(gorsel$Oran, gorsel$Oran_C1, method = "spearman", use = "complete.obs"), 3), "\n")
+sonuclar$IS3_gorsel <- gorsel
+```
+
+# Çalışma 2: Keşifsel kişilik analizleri
+
+Deneme düzeyinde karma modeller; kişilik değişkenleri z puanı. Her model önce Çalışma 2'de, ardından duyarlılık analizi olarak iki çalışmanın birleşik verisinde (çalışma kovaryatıyla; Çalışma 1 = −0.5, Çalışma 2 = +0.5) kurulur. Holm düzeltmesi her keşifsel soru ve veri seti içinde ayrıdır. Bu sonuçlar hipotez testi olarak yorumlanmaz.
+
+```{r ks_yardimci}
+z_ekle <- function(veri) {
+  zt <- veri %>% distinct(katilimci, .keep_all = TRUE) %>%
+    transmute(katilimci, z_Yas = as.numeric(scale(suppressWarnings(as.numeric(Yas)))),
+              across(all_of(olcek_sut), ~ as.numeric(scale(.x)), .names = "z_{.col}"))
+  veri %>% left_join(zt, by = "katilimci")
+}
+ks_veri <- list("\u00c7al\u0131\u015fma 2" = list(veri = z_ekle(dB), ek = ""))
+if (ks_birlesik && n_distinct(dA$katilimci) >= 10)
+  ks_veri[["Birle\u015fik (\u00c71 + \u00c72)"]] <- list(veri = z_ekle(d), ek = " + orneklem_c")
+
+# sabit: "y ~ x + sure_c" gibi; önce rastgele süre eğimli model denenir
+ks_model <- function(sabit, veri, soru, terim_desen, ek) {
+  f <- c(paste0(sabit, ek, " + (1 + sure_c | katilimci) + (1 | uyaran)"),
+         paste0(sabit, ek, " + (1 | katilimci) + (1 | uyaran)"))
+  m <- tryCatch(glmm(f, veri), error = function(e) { cat("\n\nModel kurulamad\u0131:", conditionMessage(e), "\n\n"); NULL })
+  if (is.null(m)) return(tibble())
+  or_tablo(m, soru) %>% filter(grepl(terim_desen, Terim)) %>% mutate(Soru = soru, .before = 1)
+}
+ks_calistir <- function(fonk) {
+  map_dfr(names(ks_veri), function(nm) {
+    cat("\n\n**Veri:", nm, "**\n\n")
+    fonk(ks_veri[[nm]]$veri, ks_veri[[nm]]$ek) %>% mutate(Veri = nm, .before = 1)
+  }) %>% holm(Veri)
+}
+var_mi <- function(...) all(c(...) %in% c(names(d), paste0("z_", olcek_sut), "z_Yas"))
+```
+
+## KS1: Tehdit duyarlılığı ve korku tanıma
+
+```{r ks1, results='asis'}
+t_ks1 <- if (var_mi("z_PDO_Kac", "z_PDO_Don", "z_PDO_DIS")) ks_calistir(function(v, ek)
+  ks_model("dogru ~ z_PDO_Kac + z_PDO_Don + z_PDO_DIS + sure_c", v %>% filter(emotion == "fear"),
+           "KS1: korku denemelerinde do\u011fruluk", "^z_", ek)) else tibble()
+print(kable(t_ks1, digits = 3, caption = "KS1 (Holm soru ve veri seti i\u00e7inde)"))
+sonuclar$KS1 <- t_ks1
+```
+
+## KS2: Kaygı ve tehdit yorumu
+
+Her kaygı ölçüsü ayrı modelde; tehdit içermeyen duruşlarda tehdit etiketi, Kaç ve Don kontrol edilerek.
+
+```{r ks2, results='asis'}
+t_ks2 <- ks_calistir(function(v, ek) map_dfr(kaygi_olc, function(o) {
+  z <- paste0("z_", o)
+  if (!var_mi(z, "z_PDO_Kac", "z_PDO_Don")) return(tibble())
+  ks_model(paste0("tehdit_etiketi ~ ", z, " * sure_c + z_PDO_Kac + z_PDO_Don"), v %>% filter(tehdit_c < 0),
+           paste("KS2:", o), paste0("^", z), ek)
+}))
+print(kable(t_ks2, digits = 3, caption = "KS2: kayg\u0131 ana etkisi ve kayg\u0131 \u00d7 s\u00fcre (Holm soru ve veri seti i\u00e7inde)"))
+sonuclar$KS2 <- t_ks2
+```
+
+## KS3: Ödüle duyarlılık, mutluluk tanıma ve mutluluk yorumu
+
+```{r ks3, results='asis'}
+t_ks3 <- ks_calistir(function(v, ek) map_dfr(odul_olc, function(o) {
+  z <- paste0("z_", o)
+  if (!var_mi(z)) return(tibble())
+  bind_rows(
+    ks_model(paste0("dogru ~ ", z, " + sure_c"), v %>% filter(emotion == "joy"),
+             paste("KS3: mutluluk tan\u0131ma,", o), paste0("^", z), ek),
+    ks_model(paste0("mutluluk_etiketi ~ ", z, " * sure_c"), v %>% filter(emotion != "joy"),
+             paste("KS3: mutluluk etiketi,", o), paste0("^", z), ek))
+}))
+print(kable(t_ks3, digits = 3, caption = "KS3 (Holm soru ve veri seti i\u00e7inde)"))
+sonuclar$KS3 <- t_ks3
+```
+
+## KS4: Birincil ve ikincil psikopati
+
+İki boyut aynı modelde, duyguyla etkileşimli. Duygu bazında eğimler log-odds cinsinden, z puanı başınadır.
+
+```{r ks4, results='asis'}
+ks4_anova <- list(); ks4_egim <- list()
+if (var_mi("z_LEVENSON_Birincil", "z_LEVENSON_Ikincil")) for (nm in names(ks_veri)) {
+  cat("\n\n**Veri:", nm, "**\n\n")
+  m4 <- tryCatch(glmm(paste0("dogru ~ (z_LEVENSON_Birincil + z_LEVENSON_Ikincil) * duygu + sure_c",
+                             ks_veri[[nm]]$ek, " + (1 | katilimci) + (1 | uyaran)"), ks_veri[[nm]]$veri),
+                 error = function(e) NULL)
+  if (is.null(m4)) next
+  a4 <- as.data.frame(Anova(m4, type = 3))
+  ks4_anova[[nm]] <- tibble(Veri = nm, Terim = rownames(a4), a4) %>% filter(grepl("LEVENSON", Terim))
+  print(kable(ks4_anova[[nm]], digits = 3, caption = paste("KS4: tip 3 Wald \u03c7\u00b2 -", nm)))
+  ks4_egim[[nm]] <- map_dfr(c("z_LEVENSON_Birincil", "z_LEVENSON_Ikincil"), function(o)
+    as_tibble(summary(emtrends(m4, ~ duygu, var = o), infer = TRUE)) %>% rename(egim = 2) %>%
+      mutate(Olcek = o, .before = 1)) %>%
+    mutate(Veri = nm, .before = 1, duygu = duygu_tr[as.character(duygu)], p = p.value) %>% holm()
+  print(kable(ks4_egim[[nm]], digits = 3, caption = paste("KS4: duygu baz\u0131nda e\u011fimler -", nm)))
+}
+sonuclar$KS4_anova <- bind_rows(ks4_anova)
+sonuclar$KS4_egimler <- bind_rows(ks4_egim)
+```
+
+## KS5: Yaş ve cinsiyet
+
+```{r ks5, results='asis'}
+t_ks5 <- ks_calistir(function(v, ek) {
+  v <- v %>% filter(!is.na(Cinsiyet2), !is.na(z_Yas)) %>% droplevels()
+  if (nlevels(v$Cinsiyet2) < 2 || n_distinct(v$katilimci) < 10) {
+    cat("Cinsiyet iki d\u00fczeyli de\u011fil ya da yeterli kat\u0131l\u0131mc\u0131 yok; atland\u0131.\n"); return(tibble())
+  }
+  v$cinsiyet_c <- ifelse(v$Cinsiyet2 == "Erkek", 0.5, -0.5)
+  ks_model("dogru ~ z_Yas + cinsiyet_c + sure_c", v, "KS5: ya\u015f ve cinsiyet (kad\u0131n = \u22120.5, erkek = +0.5)",
+           "^(z_Yas|cinsiyet_c)", ek)
+})
+print(kable(t_ks5, digits = 3))
+sonuclar$KS5 <- t_ks5
+```
+
+## Destekleyici: Çalışma 2'de katılımcı düzeyi regresyonlar ve Bayes faktörleri
+
+Bağımlı değişken arcsin(√Hu), iki sürenin ortalaması. VIF > 5 çoklu bağlantı uyarısı sayılır. Bayes faktörleri (BF10) her ölçek-duygu çifti için korelasyon üzerinden hesaplanır (BayesFactor paketi; varsayılan genişlik).
+
+```{r ks_destek}
+huB_kat <- huB %>% group_by(katilimci, duygu) %>% summarise(Hu_as = mean(Hu_as), .groups = "drop") %>%
+  pivot_wider(names_from = duygu, values_from = Hu_as, names_prefix = "Hu_") %>%
+  left_join(kat %>% select(katilimci, all_of(olcek_sut)), by = "katilimci")
+
+reg_modelleri <- list(
+  "Hu_fear ~ PDO_Kac + PDO_Don + PDO_DIS",
+  "Hu_joy ~ BISBAS_BAS_OdulDuyarl + PDO_DAS",
+  "Hu_fear ~ LEVENSON_Birincil + LEVENSON_Ikincil",
+  "Hu_anger ~ LEVENSON_Birincil + LEVENSON_Ikincil")
+t_reg <- map_dfr(reg_modelleri, function(f) {
+  if (!all(all.vars(as.formula(f)) %in% names(huB_kat)) || nrow(huB_kat) < 10) return(tibble())
+  m <- lm(as.formula(f), data = huB_kat %>% mutate(across(all_of(olcek_sut), ~ as.numeric(scale(.x)))))
+  s <- summary(m)$coefficients; v <- car::vif(m)
+  tibble(Model = f, Terim = rownames(s)[-1], beta = s[-1, 1], SH = s[-1, 2], t = s[-1, 3], p = s[-1, 4],
+         VIF = unname(v[rownames(s)[-1]]), R2 = summary(m)$r.squared, n = nobs(m))
+}) %>% holm(Model)
+kable(t_reg, digits = 3, caption = "\u00c7al\u0131\u015fma 2: kat\u0131l\u0131mc\u0131 d\u00fczeyinde regresyonlar (standartla\u015ft\u0131r\u0131lm\u0131\u015f yorday\u0131c\u0131lar; Holm model i\u00e7inde)")
+sonuclar$Destek_regresyon <- t_reg
+
+t_bf <- expand_grid(Olcek = olcek_sut, Duygu = names(duygu_tr)) %>%
+  mutate(r = map2_dbl(Olcek, Duygu, ~ cor(huB_kat[[.x]], huB_kat[[paste0("Hu_", .y)]], use = "complete.obs")),
+         BF10 = map2_dbl(Olcek, Duygu, ~ bf10(huB_kat[[.x]], huB_kat[[paste0("Hu_", .y)]])),
+         Kanit = case_when(BF10 > 3 ~ "\u0130li\u015fki lehine", BF10 < 1/3 ~ "\u0130li\u015fki yoklu\u011fu lehine", TRUE ~ "Karars\u0131z"),
+         Duygu = duygu_tr[Duygu])
+kable(t_bf, digits = 3, caption = "\u00c7al\u0131\u015fma 2: \u00f6l\u00e7ek \u00d7 Hu korelasyonlar\u0131 ve Bayes fakt\u00f6rleri")
+sonuclar$Destek_BF <- t_bf
+```
+
+```{r c2_bitis, include=FALSE, eval=TRUE}
+knitr::opts_chunk$set(eval = TRUE)
+```
+
+# Duyarlılık analizi: Tanı bildirenler olmadan
+
+`tani_dislama <- FALSE` iken çalışır. Analiz örnekleminde kendi bildirdiği bir nörolojik ya da psikiyatrik tanı yazan katılımcılar çıkarılır ve ana modeller (Çalışma 1 doğruluk ve tehdit etiketi modelleri ile süre dz'si; Çalışma 2'de AS1–AS3b) aynı formüllerle yeniden kurulur. Tablo her test için tüm örneklemi ve tanı bildirenler olmadan sonucu alt alta verir. Bütün raporu onlarsız görmek için Ayarlar'da `tani_dislama <- TRUE` yapıp yeniden çalıştırın.
+
+```{r duyarlilik_tani, results='asis', eval=!tani_dislama}
+tanili <- d %>% distinct(orneklem, katilimci, tani_var)
+cat("\n\nAnaliz \u00f6rnekleminde tan\u0131 bildiren kat\u0131l\u0131mc\u0131: \u00c7al\u0131\u015fma 1 =",
+    sum(tanili$tani_var & tanili$orneklem == "A"), "/", sum(tanili$orneklem == "A"),
+    "; \u00c7al\u0131\u015fma 2 =", sum(tanili$tani_var & tanili$orneklem == "B"), "/", sum(tanili$orneklem == "B"), "\n\n")
+
+satir <- function(tab, terim, soru, veri_etiketi, n) {
+  if (is.null(tab)) return(tibble())
+  tab %>% filter(Terim == terim) %>%
+    transmute(Soru = soru, Orneklem = veri_etiketi, N = n, Etki = OR, Alt = OR_alt, Ust = OR_ust, p, uyari)
+}
+dz_satir <- function(veri, etiket, veri_etiketi) {
+  k <- veri %>% group_by(katilimci) %>%
+    summarise(kisa = mean(dogru[sure_c < 0]), uzun = mean(dogru[sure_c > 0]), .groups = "drop")
+  e <- eslestirilmis(k$uzun, k$kisa, etiket)
+  se <- sqrt(1 / e$n + e$dz^2 / (2 * e$n))
+  tibble(Soru = etiket, Orneklem = veri_etiketi, N = e$n, Etki = e$dz,
+         Alt = e$dz - 1.96 * se, Ust = e$dz + 1.96 * se, p = e$p, uyari = "Etki = dz")
+}
+hu_satir <- function(a, veri_etiketi, n) {
+  i <- grep("^sure_f$", rownames(a))
+  tibble(Soru = "AS3b: Hu s\u00fcre ana etkisi", Orneklem = veri_etiketi, N = n,
+         Etki = a[i, "F"], Alt = NA_real_, Ust = NA_real_, p = a[i, grep("^Pr", names(a))], uyari = "Etki = F")
+}
+TUM <- "T\u00fcm\u00fc"; TSZ <- "Tan\u0131 bildirenler olmadan"
+dA_s <- dA %>% filter(!tani_var)
+dB_s <- dB %>% filter(!tani_var)
+duy <- list()
+
+if (!any(tanili$tani_var)) {
+  cat("Analiz \u00f6rnekleminde tan\u0131 bildiren yok; duyarl\u0131l\u0131k analizi gerekmiyor.\n\n")
+} else {
+  # --- Çalışma 1
+  if (sum(tanili$tani_var & tanili$orneklem == "A") > 0 && n_distinct(dA_s$katilimci) >= 10) {
+    cat("\n\n**\u00c7al\u0131\u015fma 1, tan\u0131 bildirenler olmadan:**\n\n")
+    m_A_s <- glmm(c("dogru ~ sure_c * tehdit_c + (1 + sure_c | katilimci) + (1 + sure_c | uyaran)",
+                    "dogru ~ sure_c * tehdit_c + (1 + sure_c | katilimci) + (1 | uyaran)",
+                    "dogru ~ sure_c * tehdit_c + (1 | katilimci) + (1 | uyaran)"), dA_s)
+    t_A_s <- or_tablo(m_A_s, yazdir = FALSE)
+    m_A3_s <- glmm(c("tehdit_etiketi ~ sure_c + (1 + sure_c | katilimci) + (1 | uyaran)",
+                     "tehdit_etiketi ~ sure_c + (1 | katilimci) + (1 | uyaran)"), dA_s %>% filter(tehdit_c < 0))
+    t_A3_s <- or_tablo(m_A3_s, yazdir = FALSE)
+    nA <- n_distinct(dA$katilimci); nA_s <- n_distinct(dA_s$katilimci)
+    duy$c1 <- bind_rows(
+      dz_satir(dA, "\u00c71: s\u00fcre (uzun - k\u0131sa)", TUM), dz_satir(dA_s, "\u00c71: s\u00fcre (uzun - k\u0131sa)", TSZ),
+      satir(sonuclar$C1c_model_dogruluk, "sure_c", "\u00c71: s\u00fcre (OR)", TUM, nA), satir(t_A_s, "sure_c", "\u00c71: s\u00fcre (OR)", TSZ, nA_s),
+      satir(sonuclar$C1c_model_dogruluk, "tehdit_c", "\u00c71: tehdit (OR)", TUM, nA), satir(t_A_s, "tehdit_c", "\u00c71: tehdit (OR)", TSZ, nA_s),
+      satir(sonuclar$C1c_model_dogruluk, "sure_c:tehdit_c", "\u00c71: s\u00fcre \u00d7 tehdit (OR)", TUM, nA),
+      satir(t_A_s, "sure_c:tehdit_c", "\u00c71: s\u00fcre \u00d7 tehdit (OR)", TSZ, nA_s),
+      satir(sonuclar$C1c_model_tehdit_etiketi, "sure_c", "\u00c71: tehdit etiketi ~ s\u00fcre (OR)", TUM, nA),
+      satir(t_A3_s, "sure_c", "\u00c71: tehdit etiketi ~ s\u00fcre (OR)", TSZ, nA_s))
+  }
+  # --- Çalışma 2
+  if (isTRUE(c2_var) && sum(tanili$tani_var & tanili$orneklem == "B") > 0 && n_distinct(dB_s$katilimci) >= 10) {
+    cat("\n\n**\u00c7al\u0131\u015fma 2, tan\u0131 bildirenler olmadan:**\n\n")
+    m_as12_s <- glmm(c("dogru ~ sure_c * tehdit_c + (1 + sure_c | katilimci) + (1 + sure_c | uyaran)",
+                       "dogru ~ sure_c * tehdit_c + (1 + sure_c | katilimci) + (1 | uyaran)",
+                       "dogru ~ sure_c * tehdit_c + (1 | katilimci) + (1 | uyaran)"), dB_s)
+    t_as12_s <- or_tablo(m_as12_s, yazdir = FALSE)
+    m_as3a_s <- glmm(c("tehdit_etiketi ~ sure_c + (1 + sure_c | katilimci) + (1 + sure_c | uyaran)",
+                       "tehdit_etiketi ~ sure_c + (1 + sure_c | katilimci) + (1 | uyaran)",
+                       "tehdit_etiketi ~ sure_c + (1 | katilimci) + (1 | uyaran)"), dB_s %>% filter(tehdit_c < 0))
+    t_as3a_s <- or_tablo(m_as3a_s, yazdir = FALSE)
+    huB_s <- hu_hesapla(dB_s)
+    huB_s$sure_f <- factor(huB_s$sure_c, labels = c("Kisa", "Uzun"))
+    a_hu_s <- as.data.frame(Anova(lmer(Hu_as ~ sure_f * duygu + (1 | katilimci), data = huB_s),
+                                  type = 3, test.statistic = "F"))
+    nB <- n_distinct(dB$katilimci); nB_s <- n_distinct(dB_s$katilimci)
+    c2_s <- bind_rows(
+      satir(t_as12, "sure_c", "AS1: s\u00fcre", TUM, nB), satir(t_as12_s, "sure_c", "AS1: s\u00fcre", TSZ, nB_s),
+      satir(t_as12, "tehdit_c", "AS2a: tehdit", TUM, nB), satir(t_as12_s, "tehdit_c", "AS2a: tehdit", TSZ, nB_s),
+      satir(t_as12, "sure_c:tehdit_c", "AS2b: s\u00fcre \u00d7 tehdit", TUM, nB),
+      satir(t_as12_s, "sure_c:tehdit_c", "AS2b: s\u00fcre \u00d7 tehdit", TSZ, nB_s),
+      satir(t_as3a, "sure_c", "AS3a: tehdit etiketi ~ s\u00fcre", TUM, nB),
+      satir(t_as3a_s, "sure_c", "AS3a: tehdit etiketi ~ s\u00fcre", TSZ, nB_s),
+      hu_satir(a_hu, TUM, nB), hu_satir(a_hu_s, TSZ, nB_s))
+    # Holm, her örneklem için ana sorular ailesinde ayrı
+    duy$c2 <- c2_s %>% group_by(Orneklem) %>% mutate(p_Holm = p.adjust(p, "holm")) %>% ungroup()
+  }
+  t_duy <- bind_rows(duy)
+  if (nrow(t_duy) > 0) {
+    t_duy <- t_duy %>% mutate(Soru = factor(Soru, levels = unique(Soru))) %>% arrange(Soru, desc(Orneklem == TUM))
+    print(kable(t_duy, digits = 3,
+                caption = "T\u00fcm \u00f6rneklem ve tan\u0131 bildirenler olmadan: OR (Wald %95 GA), dz (%95 GA) ya da F"))
+    sonuclar$Duyarlilik_tani <- t_duy
+  }
+}
+```
+
+# Sonuçların kaydedilmesi
+
+```{r kaydet}
+wb <- createWorkbook()
+for (n in names(sonuclar)) {
+  if (is.null(sonuclar[[n]]) || nrow(sonuclar[[n]]) == 0) next
+  addWorksheet(wb, substr(n, 1, 31))
+  writeData(wb, substr(n, 1, 31), as.data.frame(sonuclar[[n]]))
+}
+kayit_dosyasi <- sub("\\.xlsx$", paste0(dosya_eki, ".xlsx"), cikti_dosyasi)   # tani_dislama = TRUE ise "_tanisiz" eki
+saveWorkbook(wb, kayit_dosyasi, overwrite = TRUE)
+cat("Kaydedildi:", normalizePath(kayit_dosyasi), "\n")
+```
+
+```{r oturum}
+sessionInfo()
+```

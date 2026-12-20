@@ -1,0 +1,529 @@
+---
+title: "BER IKCU"
+author: "OGF"
+date: "2026-12-03"
+output:
+  html_document:
+    toc: yes
+    toc_depth: 5
+    toc_float:
+      collapsed: no
+      smooth_scroll: yes
+    theme: lumen
+    highlight: default
+  pdf_document:
+    toc: yes
+    toc_depth: '5'
+  word_document:
+    toc: yes
+    toc_depth: '5'
+editor_options:
+  chunk_output_type: console
+---
+```{r setup, include=FALSE}
+# Gerekirse bir kez çalıştırın:
+# install.packages(c("readr", "dplyr", "tidyr", "purrr", "stringr", "openxlsx", "psych", "table1"))
+library(readr)
+library(dplyr)
+library(tidyr)
+library(purrr)
+library(stringr)
+library(openxlsx)
+
+```
+
+
+## 1. Ayarlar ve veri klasörü
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE}
+
+veri_klasoru <- "data"                       # Folder with PsychoPy CSV
+
+cikti_dosyasi <- "BER_data.xlsx"    # Where to save Excel output
+alt_klasorler <- FALSE                # TRUE: alt klasörlerdeki CSV dosyaları da okunur
+
+# İki ayrı dosyaya bölünmüş katılımcılar: c("ölçek_dosyası_kodu" = "BER_dosyası_kodu").
+# Katılımcı kodları paylaşılmadığı için burada boş; gerçek eşleştirmeler yerel_ayarlar.R dosyasında
+# tutulur (bu dosya .gitignore ile GitHub'a gönderilmez).
+ayri_dosyalar <- c()
+if (file.exists("yerel_ayarlar.R")) source("yerel_ayarlar.R")
+
+
+
+# expName: s\u00fcr\u00fcm (BodyOnly = 32 trial, BodyOnly_v2 = 256 trial)
+demografik <- c("participant", "Cinsiyet", "DoB", "Yas", "Bolum", "Sinif", "Gorme_durumu",
+                "Norolojik_Psikiyatrik_Tani", "date", "expName")
+
+# Deneme (trial) sütunları
+deneme <- c("emotion", "model_sex", "duration_s", "corrAnsb", "bodystim",
+            "key_resp_3.keys", "key_resp_3.rt", "key_resp_3.corr", "key_resp_3.duration")
+
+# Ölçekler ve madde sayıları
+olcekler <- c(BISBAS = 24, PDO = 27, LEVENSON = 26)
+olcek_sutunlari <- unlist(lapply(names(olcekler),
+                                 function(o) paste0(o, "_m", seq_len(olcekler[[o]]))))
+
+# Klasör yolu kontrolü
+if (!dir.exists(veri_klasoru)) {
+  stop("Klas\u00f6r bulunamad\u0131: ", veri_klasoru,
+       "\nYolu kontrol edin. Yol do\u011fruysa Rmd dosyas\u0131n\u0131 UTF-8 olarak kaydedin ",
+       "(RStudio: File > Save with Encoding > UTF-8), \u00e7\u00fcnk\u00fc yolda T\u00fcrk\u00e7e karakter var.")
+}
+```
+
+
+## 2. Tek bir dosyayı işleyen fonksiyon
+
+Her CSV'de:
+
+* **Deneme satırları:** `bodystim` dolu olan satırlardır (alıştırma denemeleri `bodyprac` ve `key_resp_2` kullandığı için dışarıda kalır).
+* **Ölçek yanıtları:** PsychoPy her ölçeğin sonunda `BISBAS_m1 ... LEVENSON_m26` sütunlarını tek bir satıra yazıyor. Fonksiyon bu sütunlardaki dolu son değeri alır. Bu sütunlar eksikse (ör. deney yarıda kaldıysa) `olcek` / `madde_no` / `cevap` satırlarındaki **son** yanıtı kullanır. Böylece katılımcı "önceki madde" ile geri dönüp yanıtını değiştirdiyse son yanıt geçerli olur.
+
+```{r fonksiyon}
+son_dolu <- function(x) {
+  x <- x[!is.na(x) & x != "" & x != "None"]
+  if (length(x) == 0) NA_character_ else tail(x, 1)
+}
+
+dosya_isle <- function(yol) {
+  # R'ın kendi okuma fonksiyonu: paket sürümünden bağımsız çalışır
+  d <- read.csv(yol, colClasses = "character", check.names = FALSE,
+                fileEncoding = "UTF-8", na.strings = c("", "NA", "None"))
+  d <- d[, names(d) != "" & !is.na(names(d)), drop = FALSE]  # sondaki boş sütunu at
+  d <- as_tibble(d, .name_repair = "unique")
+  
+  # Türkçe karakterli sütun adlarını ASCII'ye çevir (işletim sisteminden bağımsız)
+  names(d)[grepl("^B.{1,2}l.{1,2}m$", names(d), useBytes = TRUE)] <- "Bolum"
+  names(d)[grepl("^N.{1,2}rolojik", names(d), useBytes = TRUE)] <- "Norolojik_Psikiyatrik_Tani"
+  names(d)[grepl("^S.{1,2}n.{1,2}f$", names(d), useBytes = TRUE)] <- "Sinif"
+  names(d)[grepl("^G.{1,2}rme", names(d), useBytes = TRUE)] <- "Gorme_durumu"
+
+  # Eksik sütunları NA olarak ekle (farklı sürümlerde sütun eksik olabilir)
+  for (s in c(demografik, deneme, olcek_sutunlari, "olcek", "madde_no", "cevap",
+              "trials.thisN")) {
+    if (!s %in% names(d)) d[[s]] <- NA_character_
+  }
+
+  # --- Demografik bilgiler (her satırda aynı; dolu ilk değeri al)
+  demo <- d %>%
+    summarise(across(all_of(demografik), ~ son_dolu(.x))) %>%
+    mutate(kaynak_dosya = basename(yol))
+
+  # --- Ölçek yanıtları (geniş sütunlardan)
+  anket <- d %>% summarise(across(all_of(olcek_sutunlari), ~ son_dolu(.x)))
+
+  # --- Yedek: geniş sütunlar boşsa uzun formdan doldur
+  uzun <- d %>%
+    filter(!is.na(olcek), !is.na(madde_no), !is.na(cevap)) %>%
+    mutate(sutun = paste0(olcek, "_m", madde_no)) %>%
+    group_by(sutun) %>%
+    summarise(cevap = last(cevap), .groups = "drop")
+  for (i in seq_len(nrow(uzun))) {
+    s <- uzun$sutun[i]
+    if (s %in% names(anket) && is.na(anket[[s]])) anket[[s]] <- uzun$cevap[i]
+  }
+
+  # --- Ana deneme satırları
+  denemeler <- d %>%
+    filter(!is.na(bodystim)) %>%
+    mutate(deneme_no = as.integer(trials.thisN) + 1L) %>%
+    select(deneme_no, all_of(deneme))
+
+  list(
+    denemeler = bind_cols(demo[rep(1, nrow(denemeler)), ], denemeler),
+    katilimci = bind_cols(demo, anket, tibble(n_deneme = nrow(denemeler)))
+  )
+}
+```
+
+## 3. Tüm dosyaları oku ve birleştir
+
+```{r birlestir}
+dosyalar <- list.files(veri_klasoru, pattern = "\\.csv$", full.names = TRUE,
+                       recursive = alt_klasorler, ignore.case = TRUE)
+# Excel'in açık dosyalar için oluşturduğu geçici "~$..." dosyalarını atla
+dosyalar <- dosyalar[!startsWith(basename(dosyalar), "~$")]
+cat(length(dosyalar), "CSV dosyas\u0131 bulundu.\n")
+
+if (length(dosyalar) == 0) {
+  print(list.files(veri_klasoru, recursive = alt_klasorler))
+  stop("Klas\u00f6rde CSV bulunamad\u0131. Klas\u00f6r\u00fcn i\u00e7indekiler yukar\u0131da listelendi.")
+}
+
+# Hatalı bir dosya tüm işlemi durdurmasın
+guvenli_isle <- safely(dosya_isle)
+sonuclar <- map(dosyalar, guvenli_isle)
+
+hatalar <- tibble(dosya = basename(dosyalar),
+                  hata = map_chr(sonuclar, ~ if (is.null(.x$error)) NA_character_
+                                             else conditionMessage(.x$error))) %>%
+  filter(!is.na(hata))
+basarili <- compact(map(sonuclar, "result"))
+
+if (length(basarili) == 0) {
+  stop("Hi\u00e7bir dosya okunamad\u0131. \u0130lk dosyan\u0131n hatas\u0131: ", hatalar$hata[1])
+}
+
+denemeler_tum <- map_dfr(basarili, "denemeler")
+katilimci_tum <- map_dfr(basarili, "katilimci")
+
+# Ayrı dosyalara bölünmüş katılımcıları birleştir: ölçek dosyasındaki yanıtlar
+# ve eksik demografik bilgiler BER dosyasının satırına aktarılır, ölçek dosyasının satırı silinir
+for (kaynak in names(ayri_dosyalar)) {
+  hedef <- ayri_dosyalar[[kaynak]]
+  i_h <- which(katilimci_tum$participant == hedef & katilimci_tum$n_deneme > 0)
+  i_k <- setdiff(which(katilimci_tum$participant == kaynak |
+                         startsWith(katilimci_tum$kaynak_dosya, paste0(kaynak, "_"))), i_h)
+  if (length(i_h) != 1 || length(i_k) != 1) {
+    warning("Ayr\u0131 dosya birle\u015ftirilemedi: ", kaynak, " -> ", hedef,
+            " (BER sat\u0131r\u0131: ", length(i_h), ", \u00f6l\u00e7ek sat\u0131r\u0131: ", length(i_k), ")")
+    next
+  }
+  doldur <- setdiff(names(katilimci_tum), c("participant", "kaynak_dosya", "n_deneme", "date", "expName"))
+  for (s in doldur) {
+    if (is.na(katilimci_tum[[s]][i_h]) || katilimci_tum[[s]][i_h] == "")
+      katilimci_tum[[s]][i_h] <- katilimci_tum[[s]][i_k]
+  }
+  denemeler_tum <- denemeler_tum %>% filter(kaynak_dosya != katilimci_tum$kaynak_dosya[i_k])
+  cat("Birle\u015ftirildi:", katilimci_tum$kaynak_dosya[i_k], "->", katilimci_tum$kaynak_dosya[i_h], "\n")
+  katilimci_tum <- katilimci_tum[-i_k, ]
+}
+
+# Sayısal sütunları sayıya çevir
+sayisal <- c("Yas", "duration_s", "corrAnsb", "key_resp_3.keys", "key_resp_3.rt",
+             "key_resp_3.corr", "key_resp_3.duration")
+denemeler_tum <- denemeler_tum %>% mutate(across(any_of(sayisal), as.numeric))
+katilimci_tum <- katilimci_tum %>%
+  mutate(across(any_of(c("Yas", olcek_sutunlari)), as.numeric))
+
+# Ölçek maddelerini deneme verisine de ekle (her katılımcının satırlarına)
+birlesik <- denemeler_tum %>%
+  left_join(katilimci_tum %>% select(kaynak_dosya, all_of(olcek_sutunlari)),
+            by = "kaynak_dosya")
+
+cat(nrow(katilimci_tum), "kat\u0131l\u0131mc\u0131,", nrow(denemeler_tum), "deneme sat\u0131r\u0131.\n")
+if (nrow(hatalar) > 0) print(hatalar)
+```
+
+## 4. Kontroller
+
+```{r kontrol}
+# Aynı katılımcı kodu birden fazla dosyada var mı?
+katilimci_tum %>% count(participant) %>% filter(n > 1)
+
+# Deneme sayısı beklenenden farklı olan katılımcılar
+table(katilimci_tum$n_deneme)
+
+# Ölçek yanıtı eksik olan katılımcılar
+katilimci_tum %>%
+  mutate(eksik_madde = rowSums(is.na(across(all_of(olcek_sutunlari))))) %>%
+  filter(eksik_madde > 0) %>%
+  select(participant, kaynak_dosya, eksik_madde)
+```
+
+## 5. Ölçek puanlaması
+
+**Puanlama anahtarları**
+
+* **BIS/BAS** (Şişman, 2012): Maddeler 1 = Tamamen katılıyorum ile 4 = Hiç katılmıyorum arasında yanıtlanır. 2. ve 22. maddeler dışındaki tüm maddeler ters çevrilir. Böylece yüksek puan, o özelliğin yüksek olduğunu gösterir. Alt ölçekler: Davranışsal İnhibisyon (DİS) 2, 8, 13, 16, 19, 22, 24; Ödüle Duyarlılık 4, 7, 14, 18, 23; Eğlence Arayışı 5, 10, 15, 20; Dürtü 3, 9, 12, 21. Dolgu maddeleri (1, 6, 11, 17) puanlanmaz. DAS toplamı, üç DAS alt ölçeğinin toplamıdır.
+* **Levenson (LSRP)**, Türkçe form (Engeler, 2005, Tablo 16–17): Maddeler 1 = Kesinlikle katılmıyorum ile 4 = Kesinlikle katılıyorum arasında yanıtlanır. Türkçe formda maddeler karışık sıradadır; orijinal İngilizce formdaki gibi "ilk 16 madde birincil" **değildir**.
+    * Birincil psikopati: 2, 4, 7, 9, 11, 12, 13, 15, 17, 19, 21, 22, 23, 24, 25, 26. Ters maddeler: 7, 13, 15, 21, 26.
+    * İkincil psikopati: 1, 3, 5, 6, 8, 10, 14, 16, 18, 20. Ters maddeler: 3, 10.
+* **PDÖ** (Balaban ve Bilge, 2021): 27 madde, 1–4 yanıt, ters madde yoktur. Alt ölçekler: DİS 2, 11, 15, 16, 19, 22, 24; DAS 5, 13, 17, 23, 26; Dövüş 3, 9, 10, 18, 25; Kaç 1, 7, 8, 21, 27; Don 4, 6, 12, 14, 20. Toplam puan hesaplanmaz.
+
+> **Madde sırası:** Anahtarlar, PsychoPy'deki madde numaralarının (ör. `LEVENSON_m1`) yukarıdaki formlardaki numaralarla aynı olduğunu varsayar. Örneğin `LEVENSON_m1` = "Sık sık canım sıkılır", `PDO_m1` = "Ne zaman tehlikeli bir durum içinde kalsam...". PsychoPy'deki madde dosyasında sıra farklıysa anahtar yanlış olur.
+
+**Puan:** Alt ölçek puanı, ters maddeler çevrildikten sonra yanıtlanan maddelerin **ortalamasıdır** (öneri formu). Bir alt ölçeğin maddelerinin %20'sinden fazlası boşsa o alt ölçeğin puanı hesaplanmaz (NA). Güvenirlik için Cronbach alfa ve McDonald omega (tek faktörlü, `psych` paketi) tüm maddeleri yanıtlamış katılımcılarda hesaplanır.
+
+Bir anahtarın `ters` alanı `NA` olarak bırakılırsa o ölçek **puanlanmaz**.
+
+> **Kontrol edin:** Kod, PsychoPy'deki `cevap` değerinin (1–4) ölçek formundaki seçenek numarasıyla aynı olduğunu varsayar. BIS/BAS için 1 = Tamamen katılıyorum, Levenson için 1 = Kesinlikle katılmıyorum. PsychoPy'de tuşlar farklı eşleştirildiyse anahtarı buna göre değiştirin.
+
+```{r puanlama}
+puan_anahtari <- list(
+
+  BISBAS = list(
+    min = 1, max = 4,
+    ters = setdiff(1:24, c(2, 22)),          # 2 ve 22 dışındaki tüm maddeler
+    alt = list(
+      BIS             = c(2, 8, 13, 16, 19, 22, 24),
+      BAS_OdulDuyarl  = c(4, 7, 14, 18, 23),
+      BAS_EglenceAray = c(5, 10, 15, 20),
+      BAS_Durtu       = c(3, 9, 12, 21),
+      BAS_Toplam      = c(4, 7, 14, 18, 23, 5, 10, 15, 20, 3, 9, 12, 21)
+    )
+  ),
+
+  # Engeler (2005), Tablo 16-17
+  LEVENSON = list(
+    min = 1, max = 4,
+    ters = c(3, 7, 10, 13, 15, 21, 26),
+    alt = list(
+      Birincil = c(2, 4, 7, 9, 11, 12, 13, 15, 17, 19, 21, 22, 23, 24, 25, 26),
+      Ikincil  = c(1, 3, 5, 6, 8, 10, 14, 16, 18, 20),
+      Toplam   = 1:26
+    )
+  ),
+
+  # Balaban ve Bilge (2021)
+  PDO = list(
+    min = 1, max = 4,
+    ters = c(),          # ters madde yok
+    alt = list(
+      DIS   = c(2, 11, 15, 16, 19, 22, 24),
+      DAS   = c(5, 13, 17, 23, 26),
+      Dovus = c(3, 9, 10, 18, 25),
+      Kac   = c(1, 7, 8, 21, 27),
+      Don   = c(4, 6, 12, 14, 20)
+    )
+  )
+)
+
+# Cronbach alfa (ek paket gerektirmez)
+eksik_esik <- 0.20     # bir alt \u00f6l\u00e7ekte izin verilen en y\u00fcksek bo\u015f madde oran\u0131
+
+# McDonald omega (tek fakt\u00f6r); psych paketi yoksa ya da hesaplanamazsa NA
+omega_hesapla <- function(m) {
+  m <- m[complete.cases(m), , drop = FALSE]
+  if (nrow(m) < 10 || ncol(m) < 3 || !requireNamespace("psych", quietly = TRUE)) return(NA_real_)
+  tryCatch(suppressWarnings(suppressMessages(
+    psych::omega(m, nfactors = 1, plot = FALSE)$omega.tot)), error = function(e) NA_real_)
+}
+
+cronbach_alfa <- function(m) {
+  m <- m[complete.cases(m), , drop = FALSE]
+  k <- ncol(m)
+  if (nrow(m) < 3 || k < 2) return(NA_real_)
+  k / (k - 1) * (1 - sum(apply(m, 2, var)) / var(rowSums(m)))
+}
+
+olcek_puanla <- function(df, olcek, anahtar) {
+  if (length(anahtar$ters) == 1 && is.na(anahtar$ters)) {
+    message("UYARI: ", olcek, " puanlanmad\u0131. puan_anahtari i\u00e7inde ters maddeleri girin ",
+            "(ters madde yoksa ters = c() yaz\u0131n).")
+    return(NULL)
+  }
+  sut <- paste0(olcek, "_m", seq_len(olcekler[[olcek]]))
+  m <- as.matrix(df[, sut])
+
+  # Aralık dışı değer kontrolü
+  aralik_disi <- sum(!is.na(m) & (m < anahtar$min | m > anahtar$max))
+  if (aralik_disi > 0) warning(olcek, ": ", aralik_disi, " yan\u0131t ", anahtar$min, "-",
+                               anahtar$max, " aral\u0131\u011f\u0131n\u0131n d\u0131\u015f\u0131nda!")
+
+  if (length(anahtar$ters) > 0)
+    m[, anahtar$ters] <- (anahtar$min + anahtar$max) - m[, anahtar$ters]
+
+  puan <- as_tibble(lapply(anahtar$alt, function(it) {
+    mm <- m[, it, drop = FALSE]
+    ort <- rowMeans(mm, na.rm = TRUE)
+    ort[rowMeans(is.na(mm)) > eksik_esik] <- NA     # %20'den fazla bo\u015f madde -> puan yok
+    ort
+  }))
+  names(puan) <- paste0(olcek, "_", names(anahtar$alt))
+
+  alfa <- tibble(olcek = olcek, alt_olcek = names(anahtar$alt),
+                 madde_sayisi = lengths(anahtar$alt),
+                 n_tam = sapply(anahtar$alt, function(it) sum(complete.cases(m[, it, drop = FALSE]))),
+                 cronbach_alfa = sapply(anahtar$alt, function(it) cronbach_alfa(m[, it, drop = FALSE])),
+                 mcdonald_omega = sapply(anahtar$alt, function(it) omega_hesapla(m[, it, drop = FALSE])))
+
+  list(puan = puan, alfa = alfa)
+}
+
+puanlama <- compact(imap(puan_anahtari, ~ olcek_puanla(katilimci_tum, .y, .x)))
+olcek_puanlari <- bind_cols(tibble(kaynak_dosya = katilimci_tum$kaynak_dosya),
+                            map(puanlama, "puan"))
+guvenirlik <- map_dfr(puanlama, "alfa")
+puan_sutunlari <- setdiff(names(olcek_puanlari), "kaynak_dosya")
+
+# Puanları katılımcı ve deneme tablolarına ekle
+katilimci_tum <- katilimci_tum %>% left_join(olcek_puanlari, by = "kaynak_dosya")
+birlesik      <- birlesik      %>% left_join(olcek_puanlari, by = "kaynak_dosya")
+
+guvenirlik
+summary(olcek_puanlari[puan_sutunlari])
+```
+
+## 6. Performans özetleri (doğruluk ve RT)
+
+Her katılımcı için:
+
+* **dogruluk:** Doğru yanıt oranı (`key_resp_3.corr` ortalaması, 0–1)
+* **rt:** Tüm denemelerde ortalama tepki süresi (sn)
+* **rt_dogru:** Yalnızca doğru denemelerde ortalama tepki süresi (sn). Literatürde en çok kullanılan RT ölçüsü budur.
+* **rt_dogru_medyan:** Doğru denemelerde medyan RT (uç değerlere daha dayanıklıdır)
+* **n:** Hücredeki deneme sayısı
+
+Özetler genel olarak ve şu kırılımlarla hesaplanır: duration, model_sex, emotion, emotion × duration, emotion × model_sex, emotion × duration × model_sex.
+
+```{r ozet}
+# İsteğe bağlı RT sınırları (sn). Örn. rt_alt <- 0.15; rt_ust <- 3
+# NA bırakılırsa hiçbir deneme dışlanmaz.
+rt_alt <- NA
+rt_ust <- NA
+
+perf <- denemeler_tum %>%
+  mutate(sure = paste0(round(duration_s * 1000), "ms"),     # 0.3 -> "300ms"
+         rt_sn = key_resp_3.rt,
+         rt_gecerli = (is.na(rt_alt) | rt_sn >= rt_alt) & (is.na(rt_ust) | rt_sn <= rt_ust))
+
+cat("RT s\u0131n\u0131rlar\u0131 nedeniyle d\u0131\u015flanan deneme:", sum(!perf$rt_gecerli, na.rm = TRUE), "\n")
+perf <- perf %>% filter(rt_gecerli %in% TRUE)
+
+nan_na <- function(x) ifelse(is.nan(x), NA, x)
+
+ozetle <- function(df, ...) {
+  df %>%
+    group_by(kaynak_dosya, participant, ...) %>%
+    summarise(
+      n               = n(),
+      dogruluk        = mean(key_resp_3.corr, na.rm = TRUE),
+      rt              = mean(rt_sn, na.rm = TRUE),
+      rt_dogru        = nan_na(mean(rt_sn[key_resp_3.corr == 1], na.rm = TRUE)),
+      rt_dogru_medyan = median(rt_sn[key_resp_3.corr == 1], na.rm = TRUE),
+      .groups = "drop"
+    )
+}
+
+# --- Uzun format (her satır: katılımcı × koşul) – grafik / ANOVA / karma model için
+ozet_uzun <- bind_rows(
+  ozetle(perf)                              %>% mutate(kirilim = "genel"),
+  ozetle(perf, sure)                        %>% mutate(kirilim = "duration"),
+  ozetle(perf, model_sex)                   %>% mutate(kirilim = "model_sex"),
+  ozetle(perf, emotion)                     %>% mutate(kirilim = "emotion"),
+  ozetle(perf, emotion, sure)               %>% mutate(kirilim = "emotion_x_duration"),
+  ozetle(perf, emotion, model_sex)          %>% mutate(kirilim = "emotion_x_model_sex"),
+  ozetle(perf, emotion, sure, model_sex)    %>% mutate(kirilim = "emotion_x_duration_x_model_sex")
+) %>%
+  relocate(kirilim, emotion, sure, model_sex, .after = participant)
+
+# --- Geniş format (her satır: bir katılımcı) – ölçeklerle korelasyon / regresyon için
+# Sütun adları: dogruluk_genel, rt_dogru_300ms, dogruluk_anger, dogruluk_anger_300ms_female ...
+ozet_genis <- ozet_uzun %>%
+  mutate(kosul = pmap_chr(list(emotion, sure, model_sex), function(...) {
+    k <- na.omit(c(...)); if (length(k) == 0) "genel" else paste(k, collapse = "_")
+  })) %>%
+  select(kaynak_dosya, participant, kosul, n, dogruluk, rt, rt_dogru, rt_dogru_medyan) %>%
+  pivot_wider(names_from = kosul,
+              values_from = c(n, dogruluk, rt, rt_dogru, rt_dogru_medyan),
+              names_glue = "{.value}_{kosul}")
+
+# Katılımcı bilgileri + ölçek maddeleri + performans: analize hazır tek tablo
+analiz <- katilimci_tum %>%
+  left_join(ozet_genis %>% select(-participant), by = "kaynak_dosya")
+
+# Hızlı bakış: grup ortalamaları
+ozet_uzun %>%
+  filter(kirilim %in% c("genel", "duration", "model_sex", "emotion")) %>%
+  group_by(kirilim, emotion, sure, model_sex) %>%
+  summarise(N = n(),
+            dogruluk = mean(dogruluk, na.rm = TRUE),
+            rt_dogru = mean(rt_dogru, na.rm = TRUE), .groups = "drop")
+```
+
+## 7. Demografik tablo
+
+```{r demografik_tablo}
+# install.packages("table1")   # gerekirse bir kez
+library(table1)
+
+demo_tab <- analiz %>%
+  mutate(
+    Cinsiyet = factor(dplyr::case_when(
+      grepl("^(k|f)", tolower(trimws(Cinsiyet))) ~ "Kad\u0131n",     # K, Kad\u0131n, kad\u0131n, female
+      grepl("^(e|m)", tolower(trimws(Cinsiyet))) ~ "Erkek",          # E, Erkek, male
+      TRUE ~ NA_character_), levels = c("Kad\u0131n", "Erkek")),
+    Bolum    = factor(Bolum),
+    Norolojik_Psikiyatrik_Tani = factor(Norolojik_Psikiyatrik_Tani),
+    dogruluk_genel_yuzde = dogruluk_genel * 100,     # %
+    rt_dogru_genel_ms    = rt_dogru_genel * 1000,    # ms
+    across(starts_with("dogruluk_") & !ends_with("_yuzde") &
+             matches("_(anger|fear|joy|sadness|300ms|1500ms|male|female)$"),
+           ~ .x * 100)
+  )
+
+label(demo_tab$Yas)                        <- "Ya\u015f"
+label(demo_tab$Cinsiyet)                   <- "Cinsiyet"
+label(demo_tab$Bolum)                      <- "B\u00f6l\u00fcm"
+label(demo_tab$Norolojik_Psikiyatrik_Tani) <- "N\u00f6rolojik / psikiyatrik tan\u0131"
+label(demo_tab$dogruluk_genel_yuzde)       <- "Genel do\u011fruluk (%)"
+label(demo_tab$rt_dogru_genel_ms)          <- "RT, do\u011fru denemeler (ms)"
+label(demo_tab$dogruluk_anger)             <- "Do\u011fruluk: \u00d6fke (%)"
+label(demo_tab$dogruluk_fear)              <- "Do\u011fruluk: Korku (%)"
+label(demo_tab$dogruluk_joy)               <- "Do\u011fruluk: Mutluluk (%)"
+label(demo_tab$dogruluk_sadness)           <- "Do\u011fruluk: \u00dcz\u00fcnt\u00fc (%)"
+label(demo_tab$dogruluk_300ms)             <- "Do\u011fruluk: 300 ms (%)"
+label(demo_tab$dogruluk_1500ms)            <- "Do\u011fruluk: 1500 ms (%)"
+
+# Ölçek puanlarının etiketleri (yalnızca puanlanan ölçekler tabloya girer)
+puan_etiket <- c(
+  BISBAS_BIS = "D\u0130S (Davran\u0131\u015fsal \u0130nhibisyon)", BISBAS_BAS_OdulDuyarl = "DAS: \u00d6d\u00fcle Duyarl\u0131l\u0131k",
+  BISBAS_BAS_EglenceAray = "DAS: E\u011flence Aray\u0131\u015f\u0131", BISBAS_BAS_Durtu = "DAS: D\u00fcrt\u00fc",
+  BISBAS_BAS_Toplam = "DAS Toplam", LEVENSON_Birincil = "LSRP Birincil psikopati",
+  LEVENSON_Ikincil = "LSRP \u0130kincil psikopati", LEVENSON_Toplam = "LSRP Toplam",
+  PDO_DIS = "PD\u00d6 D\u0130S", PDO_DAS = "PD\u00d6 DAS", PDO_Dovus = "PD\u00d6 D\u00f6v\u00fc\u015f",
+  PDO_Kac = "PD\u00d6 Ka\u00e7", PDO_Don = "PD\u00d6 Don")
+for (s in intersect(names(puan_etiket), puan_sutunlari)) label(demo_tab[[s]]) <- puan_etiket[[s]]
+
+# Sürekli değişkenler için: Ort (SS) ve Medyan [Min, Maks]
+gosterim <- c("Ort (SS)" = "Mean (SD)", "Medyan [Min, Maks]" = "Median [Min, Max]")
+
+tablo_degiskenleri <- c("Yas", "Cinsiyet", "Bolum", "Norolojik_Psikiyatrik_Tani",
+                        "dogruluk_genel_yuzde", "rt_dogru_genel_ms",
+                        "dogruluk_anger", "dogruluk_fear", "dogruluk_joy", "dogruluk_sadness",
+                        "dogruluk_300ms", "dogruluk_1500ms", puan_sutunlari)
+
+# Tüm örneklem
+table1(as.formula(paste("~", paste(tablo_degiskenleri, collapse = " + "))),
+       data = demo_tab, render.continuous = gosterim, overall = "Toplam")
+```
+
+Cinsiyete göre ayrılmış tablo (her cinsiyet ayrı sütunda, ayrıca toplam sütunu):
+
+```{r demografik_tablo_cinsiyet}
+# table1, gruplama değişkeninde boş değer kabul etmez: cinsiyeti boş olanlar bu tablodan çıkarılır
+demo_cins <- demo_tab %>% filter(!is.na(Cinsiyet), Cinsiyet != "") %>% droplevels()
+cat("Cinsiyeti bo\u015f oldu\u011fu i\u00e7in bu tablodan \u00e7\u0131kar\u0131lan kat\u0131l\u0131mc\u0131:",
+    nrow(demo_tab) - nrow(demo_cins), "\n")
+table1(as.formula(paste("~", paste(setdiff(tablo_degiskenleri, "Cinsiyet"), collapse = " + "),
+                        "| Cinsiyet")),
+       data = demo_cins, render.continuous = gosterim, overall = "Toplam")
+```
+
+Çalışmaya göre ayrılmış tablo (Çalışma 1 = 32 deneme, Çalışma 2 = 256 deneme):
+
+```{r demografik_tablo_calisma}
+demo_tab$Calisma <- factor(ifelse(tolower(trimws(demo_tab$expName)) %in% "bodyonly_v2" | demo_tab$n_deneme > 32,
+                                  "\u00c7al\u0131\u015fma 2", "\u00c7al\u0131\u015fma 1"))
+label(demo_tab$Calisma) <- "\u00c7al\u0131\u015fma"
+table1(as.formula(paste("~", paste(tablo_degiskenleri, collapse = " + "), "| Calisma")),
+       data = demo_tab, render.continuous = gosterim, overall = "Toplam")
+```
+
+## 8. Excel'e yaz
+
+Oluşan sayfalar:
+
+* **Analiz:** Her satır bir katılımcı; demografik bilgiler + ölçek maddeleri + ölçek puanları + tüm doğruluk/RT özetleri (geniş format).
+* **Guvenirlik:** Her alt ölçek için madde sayısı, tam yanıtlı katılımcı sayısı ve Cronbach alfa.
+* **Performans_Uzun:** Katılımcı × koşul özetleri (uzun format).
+* **Denemeler_Olcekler:** Her satır bir deneme; demografik bilgiler ve tüm ölçek maddeleri eklenmiş hâli.
+* **Denemeler:** Yalnızca demografik + deneme sütunları (uzun format).
+* **Katilimci_Olcekler:** Her satır bir katılımcı; demografik bilgiler + BIS/BAS, PDÖ, Levenson maddeleri.
+
+```{r excel}
+sayfalar <- list(
+  Analiz             = analiz,
+  Guvenirlik         = guvenirlik,
+  Performans_Uzun    = ozet_uzun,
+  Denemeler_Olcekler = birlesik,
+  Denemeler          = denemeler_tum,
+  Katilimci_Olcekler = katilimci_tum
+)
+if (nrow(hatalar) > 0) sayfalar$Okunamayan_Dosyalar <- hatalar
+
+write.xlsx(sayfalar, cikti_dosyasi, overwrite = TRUE,
+           firstRow = TRUE, colWidths = "auto")
+cat("Kaydedildi:", normalizePath(cikti_dosyasi), "\n")
+```
