@@ -12,7 +12,7 @@ Participants viewed photographs of body postures (faces not visible) expressing 
 |---|---|---|
 | Trials per participant | 32 | 256 (8 repetitions of the 32-trial set) |
 | Purpose | Validation of the stimuli in a Turkish sample; effect-size estimates | Confirmatory tests of the main research questions |
-| N (after exclusions) | 63 | [N] |
+| N (after exclusions) | 63 | 147 |
 
 **Main research questions (Study 2)**
 1. Does longer presentation improve recognition accuracy?
