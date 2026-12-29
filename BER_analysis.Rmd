@@ -96,8 +96,15 @@ glmm <- function(formuller, veri) {
   yakinsama_sorunu <- function(m) {
     msj <- m@optinfo$conv$lme4$messages
     msj <- msj[!grepl("singular", msj)]
+    if (length(msj) > 0) {
+      # Büyük veride lme4'ün gradyan uyarısı çoğu zaman yanlış alarmdır: göreli gradyan küçükse yakınsamış say
+      rg <- tryCatch(with(m@optinfo$derivs, max(abs(solve(Hessian, gradient)))), error = function(e) Inf)
+      if (!is.finite(rg) || rg > 0.001) return(TRUE)
+    }
     se <- sqrt(diag(as.matrix(vcov(m))))
-    length(msj) > 0 || any(!is.finite(se)) || any(se < 0.01)
+    # Tanımsız ya da çok büyük SH: ayrışma (separation) işareti. (Eski "SH < 0.01" kuralı kaldırıldı:
+    # 37.000 denemede blok eğimi gibi küçük ölçekli bir katsayının SH'si doğal olarak 0.01'in altına iner.)
+    any(!is.finite(se)) || any(se > 10)
   }
   uydur <- function(f, opt) tryCatch(
     suppressWarnings(glmer(as.formula(f), data = veri, family = binomial,
@@ -530,7 +537,6 @@ kable(c1_gorsel, digits = 3, caption = "\u00c7al\u0131\u015fma 1: g\u00f6rsel \u
 cat(sum(c1_gorsel$Sanstan_yuksek), "/", nrow(c1_gorsel),
     "g\u00f6rsel \u00d7 s\u00fcre h\u00fccresi \u015fanstan anlaml\u0131 bi\u00e7imde y\u00fcksek (Holm).\n")
 sonuclar$C1a_gorsel <- c1_gorsel
-
 ```
 
 ## Ç1b: Lopez ve ark. (2017) normlarıyla karşılaştırma
@@ -1173,6 +1179,10 @@ for (n in names(sonuclar)) {
 kayit_dosyasi <- sub("\\.xlsx$", paste0(dosya_eki, ".xlsx"), cikti_dosyasi)   # tani_dislama = TRUE ise "_tanisiz" eki
 saveWorkbook(wb, kayit_dosyasi, overwrite = TRUE)
 cat("Kaydedildi:", normalizePath(kayit_dosyasi), "\n")
+```
+
+```{r oturum}
+sessionInfo()
 ```
 
 ```{r oturum}
